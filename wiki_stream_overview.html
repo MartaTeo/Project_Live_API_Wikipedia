@@ -1,0 +1,446 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wikipedia Knowledge Pulse — Architecture &amp; Stream Plan</title>
+  <style>
+    :root {
+      --bg: #f5f4fa;
+      --surface: #ffffff;
+      --surface-alt: #f0eef7;
+      --border: #d8d2ea;
+      --border-strong: #b8aee0;
+      --text: #1c192b;
+      --muted: #625d7a;
+      --violet: #6d28d9;
+      --violet-soft: #ede9fe;
+      --violet-mid: #ddd6fe;
+      --slate-pill: #e2e8f0;
+      --slate-text: #334155;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      padding: 2rem 1.5rem 4rem;
+      max-width: 1020px;
+      margin: 0 auto;
+    }
+
+    /* Top Navigation Bar */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      padding-bottom: 1rem;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 1.75rem;
+    }
+    .nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }
+    .nav-links a {
+      text-decoration: none;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 0.3rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--surface);
+      transition: all 0.15s ease;
+    }
+    .nav-links a:hover {
+      color: var(--violet);
+      border-color: var(--violet);
+      background: var(--violet-soft);
+    }
+
+    /* Live Pulse Badge */
+    .live-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--violet);
+      background: var(--violet-soft);
+      border: 1px solid var(--violet-mid);
+      padding: 0.25rem 0.65rem;
+      border-radius: 4px;
+    }
+    .pulse-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--violet);
+      animation: pulse 1.8s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+
+    header {
+      border-left: 3px solid var(--violet);
+      padding-left: 1.15rem;
+      margin-bottom: 2.25rem;
+    }
+    h1 {
+      font-size: 1.9rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.96rem;
+      margin-top: 0.35rem;
+    }
+
+    /* Section Headers with Numbering & Lines */
+    .section-head {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      margin: 2.5rem 0 1rem;
+      padding-bottom: 0.45rem;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-num {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: var(--violet);
+      background: var(--violet-soft);
+      padding: 0.15rem 0.45rem;
+      border-radius: 4px;
+      border: 1px solid var(--violet-mid);
+    }
+    h2 {
+      font-size: 1rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text);
+    }
+
+    /* Grids & Cards */
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 0.9rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0.9rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1.1rem 1.2rem;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .card:hover {
+      border-color: var(--violet);
+      transform: translateY(-2px);
+    }
+    .card-accent {
+      border-top: 2px solid var(--violet);
+    }
+    .metric-label {
+      font-size: 0.74rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      font-weight: 600;
+    }
+    .metric-value {
+      font-size: 1.55rem;
+      font-weight: 700;
+      color: var(--violet);
+      margin: 0.2rem 0;
+    }
+    .metric-sub { font-size: 0.83rem; color: var(--muted); }
+
+    /* Interactive Pipeline */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1.25rem 1.35rem;
+    }
+    .pipeline {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.45rem;
+      margin: 0.5rem 0 1rem;
+    }
+    .step-btn {
+      background: var(--surface-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 0.45rem 0.8rem;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .step-btn:hover, .step-btn.active {
+      background: var(--violet-soft);
+      border-color: var(--violet);
+      color: var(--violet);
+    }
+    .arrow { color: var(--muted); font-size: 0.9rem; }
+    .step-detail {
+      border-left: 2px solid var(--violet);
+      background: var(--surface-alt);
+      padding: 0.75rem 1rem;
+      border-radius: 0 5px 5px 0;
+      font-size: 0.9rem;
+      color: var(--text);
+    }
+
+    /* Terminal */
+    .terminal {
+      background: #1c192b;
+      color: #e2e0f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      padding: 0.95rem 1.1rem;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      overflow-x: auto;
+      margin: 0.85rem 0;
+    }
+    .terminal .dim { color: #9b95b5; }
+
+    /* Tables & Filters */
+    .filter-bar {
+      display: flex;
+      gap: 0.45rem;
+      margin-bottom: 0.75rem;
+    }
+    .filter-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 0.3rem 0.7rem;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .filter-btn.active, .filter-btn:hover {
+      background: var(--violet-soft);
+      border-color: var(--violet);
+      color: var(--violet);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      font-size: 0.89rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 0.68rem 0.95rem;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: var(--surface-alt);
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    tbody tr:hover { background: #faf9fd; }
+    tr:last-child td { border-bottom: none; }
+    code {
+      background: var(--violet-soft);
+      color: var(--violet);
+      padding: 0.1rem 0.35rem;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.84em;
+    }
+    .pill {
+      display: inline-block;
+      padding: 0.14rem 0.5rem;
+      border-radius: 4px;
+      font-size: 0.76rem;
+      font-weight: 600;
+      background: var(--violet-soft);
+      color: var(--violet);
+    }
+    .pill-neutral {
+      background: var(--slate-pill);
+      color: var(--slate-text);
+    }
+    ul { padding-left: 1.2rem; margin-top: 0.45rem; }
+    li { margin-bottom: 0.3rem; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <span class="live-badge"><span class="pulse-dot"></span> Live SSE Stream &bull; M2 IASO</span>
+    <nav class="nav-links">
+      <a href="#plan">01 Plan</a>
+      <a href="#snapshot">02 Snapshot</a>
+      <a href="#live">03 Live Feed</a>
+      <a href="#schema">04 Schema</a>
+    </nav>
+  </div>
+
+  <header>
+    <h1>Wikipedia Knowledge Pulse &amp; Vandalism Detector</h1>
+    <p class="subtitle">Real-time streaming pipeline using Wikimedia EventStreams, Apache Kafka, Spark Structured Streaming, and Machine Learning.</p>
+  </header>
+
+  <div id="plan" class="section-head">
+    <span class="sec-num">01</span>
+    <h2>Project Plan &amp; Architecture</h2>
+  </div>
+  <div class="grid-3" style="margin-bottom: 1rem;">
+    <div class="card card-accent">
+      <div class="metric-label">Question 1</div>
+      <div style="font-weight: 700; margin: 0.25rem 0;">Knowledge Pulse</div>
+      <div class="metric-sub">Which topics and languages are spiking in edit velocity right now?</div>
+    </div>
+    <div class="card card-accent">
+      <div class="metric-label">Question 2</div>
+      <div style="font-weight: 700; margin: 0.25rem 0;">Bot vs. Human</div>
+      <div class="metric-sub">What share of live edits comes from automated bots versus humans?</div>
+    </div>
+    <div class="card card-accent">
+      <div class="metric-label">Question 3</div>
+      <div style="font-weight: 700; margin: 0.25rem 0;">Vandalism Detection</div>
+      <div class="metric-sub">Can ML flag suspicious edits (e.g., large anonymous deletions) in real time?</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="metric-label" style="margin-bottom: 0.4rem;">Interactive Pipeline (click a stage)</div>
+    <div class="pipeline">
+      <button class="step-btn active" onclick="showStep(0, this)">1. Wikimedia SSE</button><span class="arrow">&rarr;</span>
+      <button class="step-btn" onclick="showStep(1, this)">2. Kafka Producer</button><span class="arrow">&rarr;</span>
+      <button class="step-btn" onclick="showStep(2, this)">3. Spark Streaming</button><span class="arrow">&rarr;</span>
+      <button class="step-btn" onclick="showStep(3, this)">4. ML Scoring</button><span class="arrow">&rarr;</span>
+      <button class="step-btn" onclick="showStep(4, this)">5. Live Dashboard</button>
+    </div>
+    <div id="step-detail" class="step-detail">
+      <strong>Wikimedia SSE:</strong> Connects to <code>https://stream.wikimedia.org/v2/stream/recentchange</code> and receives continuous JSON edit events (~26/sec) with zero API key.
+    </div>
+  </div>
+
+  <div id="snapshot" class="section-head">
+    <span class="sec-num">02</span>
+    <h2>Observed Stream Snapshot</h2>
+  </div>
+  <div class="grid-4">
+    <div class="card">
+      <div class="metric-label">Throughput</div>
+      <div class="metric-value">26.4 / sec</div>
+      <div class="metric-sub">30 events in 1.14s (continuous SSE)</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Bot vs. Human</div>
+      <div class="metric-value">37% / 63%</div>
+      <div class="metric-sub">11 bots, 19 humans in sample</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Byte Delta (avg)</div>
+      <div class="metric-value">+588.9 B</div>
+      <div class="metric-sub">Min: -4 B &nbsp;|&nbsp; Max: +2,028 B</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Top Projects</div>
+      <div class="metric-value">5+ Wikis</div>
+      <div class="metric-sub">commons (12), enwiki (5), wikidata (5)</div>
+    </div>
+  </div>
+
+  <div id="live" class="section-head">
+    <span class="sec-num">03</span>
+    <h2>Following the Live Data</h2>
+  </div>
+  <div class="panel">
+    <p>Running <code>python3 watch_live.py</code> prints each incoming edit in real time:</p>
+    <div class="terminal">
+<span class="dim">[15:04:10]</span> en.wikipedia.org     | HUMAN | edit       |    +38B | Trivium Packaging
+<span class="dim">[15:04:10]</span> commons.wikimedia.org| BOT   | categorize |     N/A | Category:Files_needing_review
+<span class="dim">[15:04:11]</span> fr.wikipedia.org     | HUMAN | edit       |  -1420B | Tour_Eiffel
+    </div>
+    <ul>
+      <li><code>[HH:MM:SS]</code> &mdash; Event timestamp (<code>meta.dt</code>), used by Spark for watermarks and time windows.</li>
+      <li><code>server_name</code> &mdash; Language/project identifier for grouping.</li>
+      <li><code>BOT / HUMAN</code> &mdash; Actor type (<code>bot</code> boolean).</li>
+      <li><code>delta_bytes</code> &mdash; Net text change (<code>length.new - length.old</code>), a primary signal for vandalism detection.</li>
+    </ul>
+  </div>
+
+  <div id="schema" class="section-head">
+    <span class="sec-num">04</span>
+    <h2>Labels &amp; Key Schema Fields</h2>
+  </div>
+  <div class="filter-bar">
+    <button class="filter-btn active" onclick="filterTable('all', this)">All Fields</button>
+    <button class="filter-btn" onclick="filterTable('spark', this)">Spark Streaming</button>
+    <button class="filter-btn" onclick="filterTable('ml', this)">ML Features</button>
+  </div>
+  <table id="schema-table">
+    <thead>
+      <tr><th>Field / Label</th><th>Example</th><th>Category</th><th>Pipeline Use</th></tr>
+    </thead>
+    <tbody>
+      <tr data-cat="spark"><td><code>meta.dt</code></td><td><code>2026-12-07T15:04:10.823Z</code></td><td><span class="pill">Spark</span></td><td>Event-time watermarks &amp; sliding/tumbling windows</td></tr>
+      <tr data-cat="spark"><td><code>server_name</code></td><td><code>en.wikipedia.org</code></td><td><span class="pill">Spark</span></td><td>Grouping key per language/project</td></tr>
+      <tr data-cat="spark"><td><code>namespace</code></td><td><code>0</code></td><td><span class="pill">Spark</span></td><td>Cleaning filter (<code>0</code> = encyclopedia articles)</td></tr>
+      <tr data-cat="ml"><td><code>type</code></td><td><code>edit</code>, <code>new</code>, <code>log</code>, <code>categorize</code></td><td><span class="pill pill-neutral">ML + Spark</span></td><td>Filter noise &amp; target <code>edit</code>/<code>new</code> events</td></tr>
+      <tr data-cat="ml"><td><code>bot</code> / <code>minor</code></td><td><code>false</code> / <code>false</code></td><td><span class="pill pill-neutral">ML</span></td><td>Bot-vs-human ratio &amp; vandalism model features</td></tr>
+      <tr data-cat="ml"><td><code>length.old / new</code></td><td><code>5711</code> &rarr; <code>5749</code></td><td><span class="pill pill-neutral">ML</span></td><td>Compute <code>delta_bytes = new - old</code></td></tr>
+      <tr data-cat="ml"><td><code>user</code> / <code>comment</code></td><td><code>AriuCH</code> / <code>Added tags...</code></td><td><span class="pill pill-neutral">ML</span></td><td>Anonymous IP check &amp; comment-length feature</td></tr>
+    </tbody>
+  </table>
+
+  <script>
+    const steps = [
+      "<strong>Wikimedia SSE:</strong> Connects to <code>https://stream.wikimedia.org/v2/stream/recentchange</code> and receives continuous JSON edit events (~26/sec) with zero API key.",
+      "<strong>Kafka Producer:</strong> Publishes each raw JSON event into a Kafka topic (<code>wiki-recentchange</code>) partitioned by <code>server_name</code>.",
+      "<strong>Spark Structured Streaming:</strong> Parses JSON, filters <code>namespace == 0</code>, applies <code>meta.dt</code> watermarks, and aggregates 1-min tumbling &amp; 5-min sliding windows.",
+      "<strong>ML Scoring:</strong> Scores incoming edits for vandalism/revert risk (using <code>delta_bytes</code>, <code>bot</code>, <code>minor</code>, <code>comment_len</code>) and flags anomalous edit-velocity spikes.",
+      "<strong>Live Dashboard:</strong> Streamlit/Flask UI auto-refreshing every few seconds with live edit-rate charts, bot/human ratios, and flagged vandalism alerts."
+    ];
+    function showStep(idx, btn) {
+      document.querySelectorAll('.step-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.getElementById('step-detail').innerHTML = steps[idx];
+    }
+    function filterTable(cat, btn) {
+      document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      document.querySelectorAll('#schema-table tbody tr').forEach(row => {
+        row.style.display = (cat === 'all' || row.dataset.cat === cat) ? '' : 'none';
+      });
+    }
+  </script>
+</body>
+</html>
