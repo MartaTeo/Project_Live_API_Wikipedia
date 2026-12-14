@@ -1,13 +1,6 @@
-from pyspark.sql.types import (
-    BooleanType,
-    IntegerType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-)
+from pyspark.sql.types import StructType, StructField, StringType, IntegerType, LongType, BooleanType
 
-# Explicit schema for Wikimedia recentchange SSE JSON events
+# schema for Wikimedia recentchange JSON events
 EVENT_SCHEMA = StructType([
     StructField("meta", StructType([
         StructField("dt", StringType(), True),
