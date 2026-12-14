@@ -45,14 +45,14 @@ flowchart LR
 ## 02 · Follow a Wikipedia edit through the live pipeline
 
 ```mermaid
-%%{init: {"theme":"base","themeVariables":{"fontSize":"18px","fontFamily":"system-ui, sans-serif","lineColor":"#225C53"},"flowchart":{"nodeSpacing":56,"rankSpacing":56,"padding":18}}}%%
+%%{init: {"theme":"base","themeVariables":{"fontSize":"18px","fontFamily":"system-ui, sans-serif","lineColor":"#225C53"},"flowchart":{"nodeSpacing":56,"rankSpacing":44,"padding":26,"wrappingWidth":480}}}%%
 flowchart TD
-    A["<b>WIKIMEDIA EVENTSTREAMS</b><br/>An edit arrives with revision IDs, event time and bot flag"]
-    B["<b>KAFKA · RAW EVENTS</b><br/>Keep the original event for replay"]
-    C["<b>SPARK · CHECK + SELECT</b><br/>Validate the schema, deduplicate and keep English article edits"]
-    D["<b>MEDIAWIKI · FETCH THE DIFF</b><br/>Retrieve old and new text for a bounded sample"]
-    E["<b>SPARK · SCORE + WINDOW</b><br/>Apply the frozen model and aggregate by event time"]
-    F["<b>STREAMLIT · INSPECT</b><br/>See the diff, the score, and the window counts"]
+    A["<b>WIKIMEDIA EVENTSTREAMS</b><br/>An edit arrives with revision IDs, event time and a bot flag"]
+    B["<b>KAFKA · RAW EVENTS</b><br/>Preserve the original event so it can be replayed"]
+    C["<b>SPARK · CHECK + SELECT</b><br/>Validate and deduplicate English Wikipedia article edits"]
+    D["<b>MEDIAWIKI · FETCH THE DIFF</b><br/>Retrieve the before and after text for sampled edits"]
+    E["<b>SPARK · SCORE + WINDOW</b><br/>Apply the frozen model and group scores by event time"]
+    F["<b>STREAMLIT · INSPECT</b><br/>Show the diff, the score and event counts by window"]
     A ==> B ==> C ==> D ==> E ==> F
     classDef source fill:#D6F5EE,stroke:#007C70,stroke-width:3px,color:#092D28
     classDef transport fill:#DDEBFF,stroke:#245CA4,stroke-width:3px,color:#112B4D
