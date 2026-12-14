@@ -107,6 +107,17 @@ ACTION_INFO = {
     "new": ("Creation of a brand-new page", "#c084fc"),
 }
 
+LANG_NAMES = {
+    "en": "English", "fr": "French", "de": "German", "es": "Spanish",
+    "it": "Italian", "pt": "Portuguese", "ro": "Romanian", "ru": "Russian",
+    "ja": "Japanese", "zh": "Chinese", "pl": "Polish", "nl": "Dutch",
+    "ar": "Arabic", "tr": "Turkish", "uk": "Ukrainian", "cs": "Czech",
+    "sv": "Swedish", "ko": "Korean", "vi": "Vietnamese", "fa": "Persian",
+    "hu": "Hungarian", "fi": "Finnish", "no": "Norwegian", "da": "Danish",
+    "he": "Hebrew", "id": "Indonesian", "ca": "Catalan", "el": "Greek",
+    "commons": "Commons (Media)", "wikidata": "Wikidata",
+}
+
 kpi_placeholder = st.empty()
 charts_placeholder = st.empty()
 vhist_placeholder = st.empty()
@@ -115,6 +126,7 @@ delta_placeholder = st.empty()
 edit_analysis_placeholder = st.empty()
 feed_placeholder = st.empty()
 windows_placeholder = st.empty()
+lang_placeholder = st.empty()
 
 types_count = Counter({"edit": 0, "categorize": 0, "log": 0, "new": 0})
 tick_count = Counter({"edit": 0, "categorize": 0, "log": 0, "new": 0})
@@ -127,12 +139,41 @@ top_deletions = []
 history = deque(maxlen=30)
 delta_history = deque(maxlen=30)
 byte_events = deque()  # (timestamp, delta_b)
+lang_events = deque()  # (timestamp, lang)
 tick_added = 0
 tick_deleted = 0
 recent_events = deque(maxlen=8)
 total = 0
 start_time = time.time()
 last_ui_update = 0.0
+
+
+def render_action_bars(t_counts, l_actor, total_count):
+    rows = []
+    for label, count in t_counts.items():
+        pct = (count / total_count * 100) if total_count else 0.0
+        h_cnt = l_actor[label]["Human"]
+        b_cnt = l_actor[label]["Bot"]
+        h_pct = (h_cnt / total_count * 100) if total_count else 0.0
+        b_pct = (b_cnt / total_count * 100) if total_count else 0.0
+        desc = ACTION_INFO[label][0]
+        rows.append(
+            f'<div class="bar-row">'
+            f'  <div class="bar-label"><span>{label}</span><span>{count:,} ({pct:.1f}%)</span></div>'
+            f'  <div class="bar-desc">{desc}</div>'
+            f'  <div class="bar-track" style="display:flex;">'
+            f'    <div style="width:{h_pct:.1f}%;height:100%;background:#7c3aed;transition:width 0.3s ease;"></div>'
+            f'    <div style="width:{b_pct:.1f}%;height:100%;background:#c4b5fd;transition:width 0.3s ease;"></div>'
+            f'  </div>'
+            f'</div>'
+        )
+    legend = (
+        '<div class="legend" style="margin-top:0.4rem;">'
+        '  <span class="legend-item"><span class="dot" style="background:#7c3aed"></span>Human</span>'
+        '  <span class="legend-item"><span class="dot" style="background:#c4b5fd"></span>Bot</span>'
+        '</div>'
+    )
+    return f'<div class="card-box">{"".join(rows)}{legend}</div>'
 
 
 def render_bars(items, total_count, soft=False, with_desc=False):
@@ -282,6 +323,12 @@ with urllib.request.urlopen(req, timeout=30) as resp:
 
         wiki = e.get("server_name", "")
         title = e.get("title", "")
+        if wiki:
+            parts = wiki.split(".")
+            code = parts[1] if parts[0] == "www" and len(parts) > 1 else parts[0]
+            if code not in {"commons", "wikidata", "meta", "species", "incubator", "mediawiki"}:
+                lang = LANG_NAMES.get(code, code.upper())
+                lang_events.append((time.time(), lang, actor))
 
         if etype == "edit":
             wiki_edits[wiki] += 1
@@ -308,6 +355,12 @@ with urllib.request.urlopen(req, timeout=30) as resp:
         ts = e.get("meta", {}).get("dt", "")[11:19]
         wiki = e.get("server_name", "")
         title = e.get("title", "")
+        if wiki:
+            parts = wiki.split(".")
+            code = parts[1] if parts[0] == "www" and len(parts) > 1 else parts[0]
+            if code not in {"commons", "wikidata", "meta", "species", "incubator", "mediawiki"}:
+                lang = LANG_NAMES.get(code, code.upper())
+                lang_events.append((time.time(), lang, actor))
         recent_events.appendleft(f"[{ts}] {wiki:<20} | {actor:<5} | {etype:<10} | {title}")
 
         now = time.time()
@@ -336,7 +389,7 @@ with urllib.request.urlopen(req, timeout=30) as resp:
                 col1, col2 = st.columns(2)
                 with col1:
                     st.subheader("4 Action Labels")
-                    st.markdown(render_bars(types_count.items(), total, soft=False, with_desc=True), unsafe_allow_html=True)
+                    st.markdown(render_action_bars(types_count, label_actor, total), unsafe_allow_html=True)
                 with col2:
                     st.subheader("Humans vs. Bots")
                     st.markdown(render_bars([("Human", actor_count["Human"]), ("Bot", actor_count["Bot"])], total, soft=True), unsafe_allow_html=True)
@@ -446,3 +499,32 @@ with urllib.request.urlopen(req, timeout=30) as resp:
                             f'</div>',
                             unsafe_allow_html=True,
                         )
+
+            with lang_placeholder.container():
+                st.subheader("Language Share by Time Window (Human vs. Bot)")
+                while lang_events and lang_events[0][0] < cutoff_5m:
+                    lang_events.popleft()
+
+                for actor_lbl, bar_cls in [("Human", "bar-fill"), ("Bot", "bar-fill bar-fill-soft")]:
+                    st.markdown(f"**{actor_lbl} Edits**")
+                    l_cols = st.columns(3)
+                    for col, (w_label, secs) in zip(l_cols, [("Last 30 Seconds", 30), ("Last 1 Minute", 60), ("Last 5 Minutes", 300)]):
+                        w_cut = now - secs
+                        w_langs = Counter(l for t, l, a in lang_events if t >= w_cut and a == actor_lbl)
+                        w_tot = max(sum(w_langs.values()), 1)
+                        bars_html = "".join(
+                            f'<div class="bar-row" style="margin-bottom:0.45rem;">'
+                            f'  <div class="bar-label" style="font-size:0.8rem;"><span>{lg}</span><span>{cnt / w_tot * 100:.1f}%</span></div>'
+                            f'  <div class="bar-track" style="height:8px;"><div class="{bar_cls}" style="width:{cnt / w_tot * 100:.1f}%"></div></div>'
+                            f'</div>'
+                            for lg, cnt in w_langs.most_common(5)
+                        ) or '<div style="font-size:0.8rem;color:#64607a;">Waiting for events...</div>'
+                        with col:
+                            st.markdown(
+                                f'<div class="card-box">'
+                                f'  <div style="font-weight:700;margin-bottom:0.5rem;color:#6d28d9;">{w_label}</div>'
+                                f'  {bars_html}'
+                                f'  <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:#64607a;margin-top:0.2rem;"><span>0%</span><span>50%</span><span>100%</span></div>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
