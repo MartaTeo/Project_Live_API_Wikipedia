@@ -1,9 +1,10 @@
 import json
 import os
 import re
+import time
 import urllib.request
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, expr, from_json, round as spark_round, struct, to_json, when, window
+from pyspark.sql.functions import avg, col, count, expr, from_json, lower, round as spark_round, struct, sum as spark_sum, to_json, when, window
 from spark_schema import EVENT_SCHEMA
 
 KAFKA_SERVER = "localhost:9092"
@@ -11,6 +12,8 @@ RAW_TOPIC = "wikimedia-raw"
 INVALID_TOPIC = "wikimedia-invalid"
 MODEL_PATH = "model/ai_detector.joblib"
 OUTPUT_DIR = "output/scored_edits"
+WINDOW_DIR = "output/window_metrics"
+METRICS_FILE = "output/batch_metrics.jsonl"
 
 # load trained model if it exists, otherwise use a simple fallback score
 model = None
@@ -51,11 +54,14 @@ def process_batch(batch_df, batch_id):
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     rows = batch_df.limit(5).collect()  # cap API calls per micro-batch
+    attempted = len(rows)
+    fetched = 0
     results = []
 
     for r in rows:
         try:
             before_txt, after_txt = get_diff(r["rev_old"], r["rev_new"])
+            fetched += 1
         except Exception as e:
             print(f"batch {batch_id}: diff error for rev {r['rev_new']}: {e}")
             continue
@@ -64,6 +70,9 @@ def process_batch(batch_df, batch_id):
             continue
 
         score = predict_ai_score(after_txt)
+        delay_sec = round(time.time() - r["event_ts"].timestamp(), 2) if r["event_ts"] else None
+        comment_txt = r["comment"] or ""
+
         results.append({
             "event_ts": r["event_ts"].isoformat() if r["event_ts"] else None,
             "title": r["title"],
@@ -71,19 +80,52 @@ def process_batch(batch_df, batch_id):
             "rev_old": r["rev_old"],
             "rev_new": r["rev_new"],
             "bot": bool(r["bot"]),
+            "comment": comment_txt[:200],
+            "is_translation": bool(r["is_translation"]),
             "before_text": before_txt[:400],
             "after_text": after_txt[:400],
             "ai_score": round(score, 3),
             "high_score": score >= 0.5,
+            "end_to_end_delay": delay_sec,
             "model_version": model_version,
         })
+
+    usable = len(results)
+    diff_success = round(fetched / attempted, 3) if attempted else 0.0
+    prose_yield = round(usable / fetched, 3) if fetched else 0.0
+
+    with open(METRICS_FILE, "a", encoding="utf-8") as mf:
+        mf.write(json.dumps({
+            "batch_id": batch_id,
+            "attempted": attempted,
+            "fetched": fetched,
+            "usable_prose": usable,
+            "diff_success": diff_success,
+            "prose_yield": prose_yield,
+        }) + "\n")
 
     if results:
         path = os.path.join(OUTPUT_DIR, f"batch_{batch_id}.jsonl")
         with open(path, "w", encoding="utf-8") as f:
             for item in results:
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
-        print(f"batch {batch_id}: saved {len(results)} scored edits")
+
+    print(f"batch {batch_id}: tried={attempted}, fetched={fetched}, scored={usable} | diff_success={diff_success}, prose_yield={prose_yield}")
+
+
+def save_windows(batch_df, batch_id):
+    if batch_df.isEmpty():
+        return
+
+    print(f"\n--- 5-min windows (batch {batch_id}) ---")
+    batch_df.show(truncate=False)
+
+    os.makedirs(WINDOW_DIR, exist_ok=True)
+    records = [json.loads(line) for line in batch_df.toJSON().collect()]
+    with open(os.path.join(WINDOW_DIR, f"window_batch_{batch_id}.json"), "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+    with open(os.path.join(WINDOW_DIR, "latest_windows.json"), "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
 
 
 def main():
@@ -121,6 +163,8 @@ def main():
         col("data.bot").alias("bot"),
         col("data.title").alias("title"),
         col("data.page_id").alias("page_id"),
+        col("data.comment").alias("comment"),
+        when(lower(col("data.comment")).contains("translat"), True).otherwise(False).alias("is_translation"),
         col("data.revision.old").alias("rev_old"),
         col("data.revision.new").alias("rev_new"),
         (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
@@ -172,6 +216,7 @@ def main():
         .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
         .agg(
             count("*").alias("edit_count"),
+            spark_sum(when(col("is_translation"), 1).otherwise(0)).alias("translation_edits"),
             spark_round(avg("byte_delta"), 1).alias("avg_byte_delta"),
         )
     )
@@ -179,8 +224,7 @@ def main():
     window_query = (
         windows_df.writeStream
         .outputMode("update")
-        .format("console")
-        .option("truncate", "false")
+        .foreachBatch(save_windows)
         .option("checkpointLocation", "checkpoints/windows")
         .start()
     )

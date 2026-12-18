@@ -13,6 +13,7 @@ EVENT_SCHEMA = StructType([
     StructField("title", StringType(), True),
     StructField("page_id", LongType(), True),
     StructField("user", StringType(), True),
+    StructField("comment", StringType(), True),
     StructField("revision", StructType([
         StructField("old", LongType(), True),
         StructField("new", LongType(), True),
