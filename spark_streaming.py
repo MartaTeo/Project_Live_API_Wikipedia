@@ -345,7 +345,7 @@ def main():
 
     session_query = (
         sessions_df.writeStream
-        .outputMode("update")
+        .outputMode("append")
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_sessions)
         .option("checkpointLocation", "checkpoints/sessions")
