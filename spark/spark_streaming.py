@@ -1,6 +1,9 @@
 import json
 import os
+import signal
+import sys
 import time
+import pyspark
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
     avg,
@@ -18,20 +21,36 @@ from pyspark.sql.functions import (
     when,
     window,
 )
+
+# Let Python find spark_schema.py whether we run from repo root, spark/, or spark-submit
+current_dir = os.path.dirname(os.path.abspath(__file__))
+if current_dir not in sys.path:
+    sys.path.insert(0, current_dir)
+
 from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
 
 # Match Marta's Kafka handoff settings in kafka/README.md
-# (can be overridden with env vars to test replay topics easily)
-KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP", "127.0.0.1:19092")
+# (can be overridden with env vars to test replay topics with separate checkpoints)
+KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP") or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092")
 RAW_TOPIC = os.getenv("RAW_TOPIC", "wiki.recentchange.raw.v1")
 REVISIONS_TOPIC = os.getenv("REVISIONS_TOPIC", "wiki.recentchange.revisions.v1")
 STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")
+CHECKPOINT_DIR = os.getenv("CHECKPOINT_DIR", "checkpoints")
+OUTPUT_BASE = os.getenv("OUTPUT_BASE", "output")
 
 MODEL_PATH = "model/ai_detector.joblib"
-OUTPUT_DIR = "output/scored_edits"
-INVALID_DIR = "output/invalid_events"
-WINDOW_DIR = "output/window_metrics"
-METRICS_FILE = "output/batch_metrics.jsonl"
+OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
+INVALID_DIR = os.path.join(OUTPUT_BASE, "invalid_events")
+WINDOW_DIR = os.path.join(OUTPUT_BASE, "window_metrics")
+METRICS_FILE = os.path.join(OUTPUT_BASE, "batch_metrics.jsonl")
+
+# Pick the Kafka connector jar that matches the installed PySpark version (3.5.x or 4.x)
+spark_version = pyspark.__version__
+if spark_version.startswith("4."):
+    scala_version = "2.13"
+else:
+    scala_version = "2.12"
+KAFKA_PACKAGE = f"org.apache.spark:spark-sql-kafka-0-10_{scala_version}:{spark_version}"
 
 # Load the trained ML model if it exists; otherwise use a simple placeholder score for now
 model = None
@@ -53,6 +72,122 @@ def predict_ai_score(text):
     return round(min(0.95, score), 3)
 
 
+def parse_raw_events(raw_df):
+    """Parse raw JSON strings from Kafka and clean event_id, event_ts, and title step by step."""
+    json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
+
+    # Step 1: Pull out the fields we need from the JSON struct
+    parsed_df = json_df.select(
+        col("raw_value"),
+        col("data"),
+        col("data.meta.id").alias("meta_id"),
+        col("data.meta.dt").alias("meta_dt"),
+        col("data.id").alias("wiki_id"),
+        col("data.timestamp").alias("raw_timestamp"),
+        col("data.server_name").alias("server_name"),
+        col("data.type").alias("event_type"),
+        col("data.namespace").alias("namespace"),
+        col("data.bot").alias("bot"),
+        col("data.title").alias("raw_title"),
+        col("data.comment").alias("comment"),
+        col("data.revision.old").alias("rev_old"),
+        col("data.revision.new").alias("rev_new"),
+        (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
+    )
+
+    # Step 2: Build event_id (prefer meta.id; fallback to "server_name:id", matching kafka/pipeline.py)
+    fallback_id = concat(col("server_name"), lit(":"), col("wiki_id"))
+    parsed_df = parsed_df.withColumn(
+        "event_id",
+        when((col("meta_id").isNotNull()) & (col("meta_id") != ""), col("meta_id"))
+        .otherwise(fallback_id),
+    )
+
+    # Step 3: Build event_ts from Unix seconds (matching kafka/README.md), fallback to meta.dt
+    parsed_df = parsed_df.withColumn(
+        "event_ts",
+        coalesce(timestamp_seconds(col("raw_timestamp")), col("meta_dt").cast("timestamp")),
+    )
+
+    # Step 4: Normalize the article title ("Fixture_Lake" -> "Fixture Lake")
+    # If the title is missing or blank, fall back to event_id so unrelated records do not mix
+    parsed_df = parsed_df.withColumn("title", regexp_replace(col("raw_title"), "_", " "))
+    parsed_df = parsed_df.withColumn("title", regexp_replace(col("title"), r"\s+", " "))
+    parsed_df = parsed_df.withColumn("title", trim(col("title")))
+    parsed_df = parsed_df.withColumn(
+        "title",
+        when((col("title").isNull()) | (col("title") == ""), col("event_id")).otherwise(col("title")),
+    )
+
+    # Step 5: Flag edits whose edit comment mentions a translation
+    parsed_df = parsed_df.withColumn(
+        "is_translation",
+        when(lower(col("comment")).contains("translat"), True).otherwise(False),
+    )
+
+    return parsed_df
+
+
+def validate_raw_events(parsed_df):
+    """Tag rejected/non-article events with an error reason; keep valid enwiki article edits."""
+    checked_df = parsed_df.withColumn(
+        "error",
+        when(col("data").isNull() | col("server_name").isNull(), "invalid JSON")
+        .when(
+            (col("server_name") != "en.wikipedia.org")
+            | (col("event_type") != "edit")
+            | (col("namespace") != 0),
+            "not enwiki article edit",
+        )
+        .when(
+            col("event_ts").isNull()
+            | col("rev_old").isNull()
+            | col("rev_new").isNull()
+            | (col("rev_old") <= 0)
+            | (col("rev_new") <= 0)
+            | (col("rev_old") == col("rev_new")),
+            "missing or invalid timestamp/revision",
+        )
+        .otherwise(None),
+    )
+    return checked_df
+
+
+def parse_revisions(rev_raw_df):
+    """Parse pre-fetched diff messages from Marta's revisions topic and normalize titles."""
+    json_df = rev_raw_df.select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
+
+    revisions_df = json_df.select(
+        col("r.source").alias("source"),
+        col("r.event_id").alias("event_id"),
+        col("r.server_name").alias("server_name"),
+        col("r.title").alias("raw_title"),
+        timestamp_seconds(col("r.timestamp")).alias("event_ts"),
+        col("r.bot").alias("bot"),
+        col("r.old_revision").alias("old_revision"),
+        col("r.new_revision").alias("new_revision"),
+        col("r.status").alias("status"),
+        col("r.error").alias("error"),
+        col("r.removed_words").alias("removed_words"),
+        col("r.added_words").alias("added_words"),
+        col("r.size_band").alias("size_band"),
+        col("r.before").alias("before"),
+        col("r.after").alias("after"),
+    )
+
+    # Normalize title here too so "Fixture_Lake" becomes "Fixture Lake" everywhere
+    revisions_df = revisions_df.withColumn("title", regexp_replace(col("raw_title"), "_", " "))
+    revisions_df = revisions_df.withColumn("title", regexp_replace(col("title"), r"\s+", " "))
+    revisions_df = revisions_df.withColumn("title", trim(col("title")))
+    revisions_df = revisions_df.withColumn(
+        "title",
+        when((col("title").isNull()) | (col("title") == ""), col("event_id")).otherwise(col("title")),
+    )
+
+    revisions_df = revisions_df.filter(col("event_id").isNotNull() & col("new_revision").isNotNull())
+    return revisions_df
+
+
 def save_invalid(batch_df, batch_id):
     if batch_df.isEmpty():
         return
@@ -63,7 +198,11 @@ def save_invalid(batch_df, batch_id):
     out_path = os.path.join(INVALID_DIR, f"invalid_batch_{batch_id}.jsonl")
     with open(out_path, "w", encoding="utf-8") as f:
         for row in rows:
-            f.write(json.dumps({"raw_value": row["raw_value"], "error": row["error"]}, ensure_ascii=False) + "\n")
+            item = {
+                "raw_value": row["raw_value"],
+                "error": row["error"],
+            }
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     print(f"Invalid/skipped events (batch {batch_id}): saved {len(rows)} rows -> {out_path}")
 
@@ -73,15 +212,45 @@ def score_revisions(batch_df, batch_id):
         return
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    metrics_folder = os.path.dirname(METRICS_FILE)
+    if metrics_folder:
+        os.makedirs(metrics_folder, exist_ok=True)
+
     rows = batch_df.collect()
 
     attempted = len(rows)
     fetched = 0
     results = []
 
+    # Separate retrieval and scoring counters by bot flag (matches README sections 04 and 05)
+    bot_attempted = 0
+    bot_fetched = 0
+    bot_usable = 0
+    bot_high_score = 0
+
+    human_attempted = 0
+    human_fetched = 0
+    human_usable = 0
+    human_high_score = 0
+
+    unknown_bot_attempted = 0
+
     for row in rows:
+        is_bot = row["bot"]
+
+        if is_bot is True:
+            bot_attempted += 1
+        elif is_bot is False:
+            human_attempted += 1
+        else:
+            unknown_bot_attempted += 1
+
         if row["status"] == "fetched":
             fetched += 1
+            if is_bot is True:
+                bot_fetched += 1
+            elif is_bot is False:
+                human_fetched += 1
         else:
             continue
 
@@ -92,29 +261,48 @@ def score_revisions(batch_df, batch_id):
         after_txt = row["after"] or ""
         before_txt = row["before"] or ""
         score = predict_ai_score(after_txt)
+        is_high = score >= 0.5
 
+        if is_bot is True:
+            bot_usable += 1
+            if is_high:
+                bot_high_score += 1
+        elif is_bot is False:
+            human_usable += 1
+            if is_high:
+                human_high_score += 1
+
+        # Only compute real wall-clock delay for live events (replay uses old fixture timestamps)
         if row["event_ts"] is not None:
             event_time_str = row["event_ts"].isoformat()
-            delay_sec = round(time.time() - row["event_ts"].timestamp(), 2)
+            if row["source"] == "live":
+                delay_sec = round(time.time() - row["event_ts"].timestamp(), 2)
+            else:
+                delay_sec = None
         else:
             event_time_str = None
             delay_sec = None
 
+        # Idempotent key: wiki + revision ID + model version (from README section 04)
+        score_key = f"{row['server_name']}:{row['new_revision']}:{model_version}"
+
         record = {
+            "score_key": score_key,
             "event_id": row["event_id"],
             "source": row["source"],
+            "server_name": row["server_name"],
             "event_ts": event_time_str,
             "title": row["title"],
             "old_revision": row["old_revision"],
             "new_revision": row["new_revision"],
-            "bot": row["bot"],
+            "bot": is_bot,
             "removed_words": row["removed_words"],
             "added_words": row["added_words"],
             "size_band": row["size_band"],
             "before_text": before_txt[:400],
             "after_text": after_txt[:400],
             "ai_score": round(score, 3),
-            "high_score": score >= 0.5,
+            "high_score": is_high,
             "end_to_end_delay": delay_sec,
             "model_version": model_version,
         }
@@ -132,7 +320,27 @@ def score_revisions(batch_df, batch_id):
     else:
         prose_yield = 0.0
 
-    # Save batch health stats
+    if bot_attempted > 0:
+        bot_diff_success = round(bot_fetched / bot_attempted, 3)
+    else:
+        bot_diff_success = None
+
+    if human_attempted > 0:
+        human_diff_success = round(human_fetched / human_attempted, 3)
+    else:
+        human_diff_success = None
+
+    if bot_usable > 0:
+        bot_high_score_share = round(bot_high_score / bot_usable, 3)
+    else:
+        bot_high_score_share = None
+
+    if human_usable > 0:
+        human_high_score_share = round(human_high_score / human_usable, 3)
+    else:
+        human_high_score_share = None
+
+    # Save batch health stats (overall + broken down by bot flag)
     batch_summary = {
         "batch_id": batch_id,
         "attempted": attempted,
@@ -140,6 +348,17 @@ def score_revisions(batch_df, batch_id):
         "usable_prose": usable,
         "diff_success": diff_success,
         "prose_yield": prose_yield,
+        "bot_attempted": bot_attempted,
+        "bot_fetched": bot_fetched,
+        "bot_usable": bot_usable,
+        "bot_diff_success": bot_diff_success,
+        "bot_high_score_share": bot_high_score_share,
+        "human_attempted": human_attempted,
+        "human_fetched": human_fetched,
+        "human_usable": human_usable,
+        "human_diff_success": human_diff_success,
+        "human_high_score_share": human_high_score_share,
+        "unknown_bot_attempted": unknown_bot_attempted,
     }
     with open(METRICS_FILE, "a", encoding="utf-8") as mf:
         mf.write(json.dumps(batch_summary) + "\n")
@@ -153,7 +372,8 @@ def score_revisions(batch_df, batch_id):
 
     print(
         f"Revisions batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
-        f"| diff_success={diff_success}, prose_yield={prose_yield}"
+        f"| diff_success={diff_success}, prose_yield={prose_yield} "
+        f"| bot={bot_fetched}/{bot_attempted}, human={human_fetched}/{human_attempted}"
     )
 
 
@@ -224,7 +444,7 @@ def main():
     spark = (
         SparkSession.builder
         .appName("WikiEditStreaming")
-        .config("spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1")
+        .config("spark.jars.packages", KAFKA_PACKAGE)
         .config("spark.sql.shuffle.partitions", "4")
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
@@ -243,51 +463,17 @@ def main():
         .load()
     )
     raw_df = raw_kafka_df.select(col("value").cast("string").alias("raw_value"))
-    json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
-
-    # Use JSON 'timestamp' (Unix seconds) as event time, matching kafka/README.md
-    parsed_df = json_df.select(
-        col("raw_value"),
-        col("data"),
-        coalesce(col("data.meta.id"), concat(col("data.server_name"), lit("_"), col("data.id"))).alias("event_id"),
-        coalesce(timestamp_seconds(col("data.timestamp")), col("data.meta.dt").cast("timestamp")).alias("event_ts"),
-        col("data.server_name").alias("server_name"),
-        col("data.type").alias("event_type"),
-        col("data.namespace").alias("namespace"),
-        col("data.bot").alias("bot"),
-        trim(regexp_replace(regexp_replace(col("data.title"), "_", " "), r"\s+", " ")).alias("title"),
-        col("data.comment").alias("comment"),
-        col("data.revision.old").alias("rev_old"),
-        col("data.revision.new").alias("rev_new"),
-        (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
-    )
-
-    parsed_df = parsed_df.withColumn(
-        "is_translation",
-        when(lower(col("comment")).contains("translat"), True).otherwise(False),
-    )
-
-    # Validate records and keep only English Wikipedia article edits
-    checked_df = parsed_df.withColumn(
-        "error",
-        when(col("data").isNull() | col("server_name").isNull(), "invalid JSON")
-        .when(
-            (col("server_name") != "en.wikipedia.org")
-            | (col("event_type") != "edit")
-            | (col("namespace") != 0),
-            "not enwiki article edit",
-        )
-        .when(col("event_ts").isNull() | col("rev_new").isNull() | col("rev_old").isNull(), "missing timestamp or revision")
-        .otherwise(None),
-    )
+    parsed_df = parse_raw_events(raw_df)
+    checked_df = validate_raw_events(parsed_df)
 
     invalid_df = checked_df.filter(col("error").isNotNull())
 
+    # Bounded deduplication: drop duplicate event_ids inside the 2-minute watermark
     valid_df = (
         checked_df
         .filter(col("error").isNull())
         .withWatermark("event_ts", "2 minutes")
-        .dropDuplicates(["event_id"])
+        .dropDuplicatesWithinWatermark(["event_id"])
     )
 
     # Query 1: Save rejected / non-article events (safe with auto_create_topics=false)
@@ -295,7 +481,7 @@ def main():
         invalid_df.writeStream
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_invalid)
-        .option("checkpointLocation", "checkpoints/invalid")
+        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "invalid"))
         .start()
     )
 
@@ -315,7 +501,7 @@ def main():
         .outputMode("update")
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_windows)
-        .option("checkpointLocation", "checkpoints/windows")
+        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "windows"))
         .start()
     )
 
@@ -327,6 +513,7 @@ def main():
             count("*").alias("edit_count"),
             count(when(col("bot") == True, 1)).alias("bot_edits"),
             count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
         )
     )
 
@@ -335,7 +522,7 @@ def main():
         .outputMode("append")
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_sessions)
-        .option("checkpointLocation", "checkpoints/sessions")
+        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sessions"))
         .start()
     )
 
@@ -355,7 +542,7 @@ def main():
         .outputMode("update")
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_sliding)
-        .option("checkpointLocation", "checkpoints/sliding")
+        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sliding"))
         .start()
     )
 
@@ -373,28 +560,9 @@ def main():
     )
 
     revisions_df = (
-        rev_kafka_df
-        .select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
-        .select(
-            col("r.source").alias("source"),
-            col("r.event_id").alias("event_id"),
-            col("r.server_name").alias("server_name"),
-            col("r.title").alias("title"),
-            timestamp_seconds(col("r.timestamp")).alias("event_ts"),
-            col("r.bot").alias("bot"),
-            col("r.old_revision").alias("old_revision"),
-            col("r.new_revision").alias("new_revision"),
-            col("r.status").alias("status"),
-            col("r.error").alias("error"),
-            col("r.removed_words").alias("removed_words"),
-            col("r.added_words").alias("added_words"),
-            col("r.size_band").alias("size_band"),
-            col("r.before").alias("before"),
-            col("r.after").alias("after"),
-        )
-        .filter(col("event_id").isNotNull() & col("new_revision").isNotNull())
+        parse_revisions(rev_kafka_df)
         .withWatermark("event_ts", "2 minutes")
-        .dropDuplicates(["event_id", "new_revision"])
+        .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
     )
 
     # Query 5: Score usable prose diffs and record retrieval health metrics
@@ -402,22 +570,47 @@ def main():
         revisions_df.writeStream
         .trigger(processingTime="10 seconds")
         .foreachBatch(score_revisions)
-        .option("checkpointLocation", "checkpoints/scored")
+        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "scored"))
         .start()
     )
 
     print(f"Spark streaming started on {KAFKA_SERVER}")
     print(f"  raw topic       : {RAW_TOPIC} (startingOffsets={STARTING_OFFSETS})")
     print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
+    print(f"  checkpoints     : {CHECKPOINT_DIR}")
+    print(f"  output folder   : {OUTPUT_BASE}")
+
+    # Register signal handlers AFTER Spark starts so Ctrl+C stops cleanly without Py4J tracebacks
+    stopping = False
+
+    def handle_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGINT, handle_stop)
+    signal.signal(signal.SIGTERM, handle_stop)
+
+    queries = (invalid_query, window_query, session_query, sliding_query, score_query)
     try:
-        spark.streams.awaitAnyTermination()
+        while not stopping:
+            for q in queries:
+                if q.exception() is not None:
+                    raise q.exception()
+            time.sleep(1)
     except KeyboardInterrupt:
-        print("\nStopping Spark...")
+        pass
     finally:
-        for q in (invalid_query, window_query, session_query, sliding_query, score_query):
-            if q.isActive:
-                q.stop()
-        spark.stop()
+        print("\nStopping Spark...")
+        for q in queries:
+            try:
+                if q.isActive:
+                    q.stop()
+            except Exception:
+                pass
+        try:
+            spark.stop()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

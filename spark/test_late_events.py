@@ -1,11 +1,12 @@
 import json
 import os
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 from kafka import KafkaProducer
 
 # Match the unified Docker Kafka setup (127.0.0.1:19092) and replay topic
-KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP", "127.0.0.1:19092")
+KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP") or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092")
 RAW_TOPIC = os.getenv("RAW_TOPIC", "wiki.replay.raw.v1")
 
 
@@ -41,11 +42,16 @@ def make_edit(event_time, rev_new, title="Test Page", bot=False, server="en.wiki
 
 
 def main():
-    producer = KafkaProducer(
-        bootstrap_servers=KAFKA_SERVER,
-        key_serializer=lambda k: k.encode("utf-8"),
-        value_serializer=lambda v: v.encode("utf-8"),
-    )
+    try:
+        producer = KafkaProducer(
+            bootstrap_servers=KAFKA_SERVER,
+            key_serializer=lambda k: k.encode("utf-8"),
+            value_serializer=lambda v: v.encode("utf-8"),
+        )
+    except Exception as e:
+        print(f"Could not connect to Kafka at {KAFKA_SERVER}: {e}")
+        print("Start Kafka first with: docker compose up -d --wait kafka")
+        sys.exit(1)
 
     now = datetime.now(timezone.utc)
     base_rev = int(time.time())

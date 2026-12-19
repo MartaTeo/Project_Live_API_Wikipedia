@@ -8,6 +8,7 @@ Run from the repo root (with Kafka up and replay fixture loaded):
 
 import os
 import sys
+import pyspark
 from kafka import KafkaAdminClient
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import col, from_json
@@ -17,14 +18,23 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
+import spark_streaming
 
-KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP", "127.0.0.1:19092")
+KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP") or os.getenv("KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:19092")
 EXPECTED_TOPICS = [
     "wiki.recentchange.raw.v1",
     "wiki.recentchange.revisions.v1",
     "wiki.replay.raw.v1",
     "wiki.replay.revisions.v1",
 ]
+
+# Match the Kafka connector jar to the installed PySpark version
+spark_version = pyspark.__version__
+if spark_version.startswith("4."):
+    scala_version = "2.13"
+else:
+    scala_version = "2.12"
+KAFKA_PACKAGE = f"org.apache.spark:spark-sql-kafka-0-10_{scala_version}:{spark_version}"
 
 
 def main():
@@ -33,11 +43,16 @@ def main():
 
     # 1. Check Kafka connection and confirm all 4 topics exist
     print("=== Check 1: Kafka topics ===")
-    admin = KafkaAdminClient(bootstrap_servers=KAFKA_SERVER, request_timeout_ms=5000)
     try:
-        topics = admin.list_topics()
-    finally:
-        admin.close()
+        admin = KafkaAdminClient(bootstrap_servers=KAFKA_SERVER, request_timeout_ms=5000)
+        try:
+            topics = admin.list_topics()
+        finally:
+            admin.close()
+    except Exception as e:
+        print(f"FAIL: could not connect to Kafka at {KAFKA_SERVER}: {e}")
+        print("Start Kafka first with: docker compose up -d --wait kafka")
+        sys.exit(1)
 
     missing = []
     for topic in EXPECTED_TOPICS:
@@ -49,7 +64,7 @@ def main():
         passed += 1
     else:
         print(f"FAIL: missing topics on {KAFKA_SERVER}: {missing}")
-        failed += 1
+        print("Create them with: docker compose run --rm --no-deps topics")
         sys.exit(1)
 
     # 2. Read the replay topics with Spark and inspect them
@@ -57,7 +72,7 @@ def main():
         SparkSession.builder
         .master("local[1]")
         .appName("TestKafkaSparkIntegration")
-        .config("spark.jars.packages", "org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1")
+        .config("spark.jars.packages", KAFKA_PACKAGE)
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )
@@ -65,7 +80,7 @@ def main():
 
     try:
         print("\n=== Check 2: Read wiki.replay.raw.v1 with Spark ===")
-        raw_df = (
+        raw_kafka_df = (
             spark.read
             .format("kafka")
             .option("kafka.bootstrap.servers", KAFKA_SERVER)
@@ -73,6 +88,9 @@ def main():
             .option("startingOffsets", "earliest")
             .option("endingOffsets", "latest")
             .load()
+        )
+        raw_df = (
+            raw_kafka_df
             .select(from_json(col("value").cast("string"), EVENT_SCHEMA).alias("data"))
             .select(
                 col("data.server_name").alias("server_name"),
@@ -92,8 +110,23 @@ def main():
             print(f"FAIL: expected at least 6 raw replay events, got {raw_count}")
             failed += 1
 
-        print("\n=== Check 3: Read wiki.replay.revisions.v1 with Spark ===")
-        rev_df = (
+        print("\n=== Check 3: Run spark_streaming.py cleaning on replay raw events ===")
+        raw_text_df = raw_kafka_df.select(col("value").cast("string").alias("raw_value"))
+        checked_df = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(raw_text_df))
+        checked_df.select("event_id", "server_name", "event_type", "title", "bot", "error").show(truncate=False)
+
+        valid_count = checked_df.filter(col("error").isNull()).count()
+        invalid_count = checked_df.filter(col("error").isNotNull()).count()
+
+        if valid_count >= 2 and invalid_count >= 4:
+            print(f"PASS: Spark separated {valid_count} valid enwiki edits and {invalid_count} skipped/non-article events")
+            passed += 1
+        else:
+            print(f"FAIL: expected at least 2 valid and 4 skipped events, got valid={valid_count}, invalid={invalid_count}")
+            failed += 1
+
+        print("\n=== Check 4: Read and normalize wiki.replay.revisions.v1 with Spark ===")
+        rev_kafka_df = (
             spark.read
             .format("kafka")
             .option("kafka.bootstrap.servers", KAFKA_SERVER)
@@ -101,24 +134,21 @@ def main():
             .option("startingOffsets", "earliest")
             .option("endingOffsets", "latest")
             .load()
-            .select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
-            .select(
-                col("r.event_id").alias("event_id"),
-                col("r.title").alias("title"),
-                col("r.bot").alias("bot"),
-                col("r.status").alias("status"),
-                col("r.size_band").alias("size_band"),
-            )
-            .filter(col("event_id").isNotNull() & (col("status") == "fetched"))
         )
-        rev_df.show(truncate=False)
-        rev_count = rev_df.count()
+        rev_df = spark_streaming.parse_revisions(rev_kafka_df).filter(col("status") == "fetched")
+        rev_df.select("event_id", "title", "bot", "status", "size_band").show(truncate=False)
 
-        if rev_count >= 2:
-            print(f"PASS: Spark read {rev_count} fetched diffs from wiki.replay.revisions.v1")
+        rev_rows = rev_df.collect()
+        all_titles_clean = True
+        for row in rev_rows:
+            if "_" in (row["title"] or ""):
+                all_titles_clean = False
+
+        if len(rev_rows) >= 2 and all_titles_clean:
+            print(f"PASS: Spark read {len(rev_rows)} fetched diffs from wiki.replay.revisions.v1 with normalized titles")
             passed += 1
         else:
-            print(f"FAIL: expected at least 2 fetched diffs, got {rev_count}")
+            print(f"FAIL: expected at least 2 fetched diffs with clean titles, got {len(rev_rows)} (clean={all_titles_clean})")
             failed += 1
 
         print(f"\nDone: {passed} passed, {failed} failed.")

@@ -1,7 +1,7 @@
 """
 Simple test script for the Spark pipeline (no Kafka needed).
-Checks schemas, cleaning/filtering, deduplication, all 3 windows,
-and the revision scoring function step by step.
+Calls the real parsing, validation, and scoring functions from spark_streaming.py
+and checks deduplication, edge cases, and all 3 windows step by step.
 
 Run from the repo root:
     python3 spark/test_spark_pipeline.py
@@ -11,30 +11,15 @@ import json
 import os
 import shutil
 import sys
+import time
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import (
-    avg,
-    coalesce,
-    col,
-    concat,
-    count,
-    from_json,
-    lit,
-    lower,
-    regexp_replace,
-    session_window,
-    timestamp_seconds,
-    trim,
-    when,
-    window,
-)
+from pyspark.sql.functions import avg, col, count, session_window, when, window
 
-# Let Python find spark_schema.py and spark_streaming.py inside spark/
+# Let Python find spark_streaming.py inside spark/
 current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
-from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
 import spark_streaming
 
 
@@ -53,7 +38,7 @@ def main():
 
     try:
         # ------------------------------------------------------------
-        # TEST 1: Schema parsing, filtering, title cleanup, translation flag
+        # TEST 1: Filtering, title cleanup, translation flag, bad revisions
         # ------------------------------------------------------------
         print("\n=== Test 1: Filtering and cleaning ===")
 
@@ -89,6 +74,22 @@ def main():
             "length": {"old": 0, "new": 50},
         })
 
+        same_rev_event = json.dumps({
+            "meta": {"id": "same-rev-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 12,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "wiki": "enwiki",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Same Rev Page",
+            "user": "Alice",
+            "comment": "",
+            "revision": {"old": 50, "new": 50},
+            "length": {"old": 100, "new": 100},
+        })
+
         valid_event = json.dumps({
             "meta": {"id": "ok-1", "dt": "2026-01-01T14:02:00+00:00"},
             "id": 11,
@@ -105,65 +106,31 @@ def main():
             "length": {"old": 100, "new": 182},
         })
 
-        test_rows = [
-            (bad_json,),
-            (french_event,),
-            (missing_rev_event,),
-            (valid_event,),
-        ]
-        raw_df = spark.createDataFrame(test_rows, ["raw_value"])
-        json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
-
-        parsed_df = json_df.select(
-            col("raw_value"),
-            col("data"),
-            coalesce(col("data.meta.id"), concat(col("data.server_name"), lit("_"), col("data.id"))).alias("event_id"),
-            coalesce(timestamp_seconds(col("data.timestamp")), col("data.meta.dt").cast("timestamp")).alias("event_ts"),
-            col("data.server_name").alias("server_name"),
-            col("data.type").alias("event_type"),
-            col("data.namespace").alias("namespace"),
-            col("data.bot").alias("bot"),
-            trim(regexp_replace(regexp_replace(col("data.title"), "_", " "), r"\s+", " ")).alias("title"),
-            col("data.comment").alias("comment"),
-            col("data.revision.old").alias("rev_old"),
-            col("data.revision.new").alias("rev_new"),
-            (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
+        raw_df = spark.createDataFrame(
+            [(bad_json,), (french_event,), (missing_rev_event,), (same_rev_event,), (valid_event,)],
+            ["raw_value"],
         )
-
-        parsed_df = parsed_df.withColumn(
-            "is_translation",
-            when(lower(col("comment")).contains("translat"), True).otherwise(False),
-        )
-
-        checked_df = parsed_df.withColumn(
-            "error",
-            when(col("data").isNull() | col("server_name").isNull(), "invalid JSON")
-            .when(
-                (col("server_name") != "en.wikipedia.org")
-                | (col("event_type") != "edit")
-                | (col("namespace") != 0),
-                "not enwiki article edit",
-            )
-            .when(col("event_ts").isNull() | col("rev_new").isNull() | col("rev_old").isNull(), "missing timestamp or revision")
-            .otherwise(None),
-        )
+        parsed_df = spark_streaming.parse_raw_events(raw_df)
+        checked_df = spark_streaming.validate_raw_events(parsed_df)
 
         collected = checked_df.collect()
         row_bad = collected[0]
         row_french = collected[1]
         row_missing_rev = collected[2]
-        row_valid = collected[3]
+        row_same_rev = collected[3]
+        row_valid = collected[4]
 
         if (
             row_bad["error"] == "invalid JSON"
             and row_french["error"] == "not enwiki article edit"
-            and row_missing_rev["error"] == "missing timestamp or revision"
+            and row_missing_rev["error"] == "missing or invalid timestamp/revision"
+            and row_same_rev["error"] == "missing or invalid timestamp/revision"
             and row_valid["error"] is None
             and row_valid["title"] == "Fixture Lake"
             and row_valid["is_translation"] is True
             and row_valid["byte_delta"] == 82
         ):
-            print("PASS: bad JSON, French edit, missing revision, title cleanup, and translation flag all work")
+            print("PASS: bad JSON, non-enwiki edit, missing/same revisions, title cleanup, and translation flag all work")
             passed += 1
         else:
             print("FAIL: filtering/cleaning returned unexpected values")
@@ -171,7 +138,7 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 2: Deduplication (meta.id and fallback key)
+        # TEST 2: Deduplication (meta.id and fallback "server_name:id")
         # ------------------------------------------------------------
         print("\n=== Test 2: Deduplication ===")
 
@@ -190,7 +157,7 @@ def main():
         dup_event_2 = dup_event_1
 
         fallback_event_1 = json.dumps({
-            "meta": {"id": None, "dt": "2026-01-01T14:03:00+00:00"},
+            "meta": {"id": "", "dt": "2026-01-01T14:03:00+00:00"},
             "id": 200,
             "timestamp": 1767276180,
             "server_name": "en.wikipedia.org",
@@ -207,30 +174,60 @@ def main():
             [(dup_event_1,), (dup_event_2,), (fallback_event_1,), (fallback_event_2,)],
             ["raw_value"],
         )
-        dup_parsed = dup_raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA)).select(
-            coalesce(col("data.meta.id"), concat(col("data.server_name"), lit("_"), col("data.id"))).alias("event_id"),
-            timestamp_seconds(col("data.timestamp")).alias("event_ts"),
-            col("data.server_name").alias("server_name"),
-            col("data.type").alias("event_type"),
-            col("data.namespace").alias("namespace"),
-            col("data.bot").alias("bot"),
-            trim(regexp_replace(regexp_replace(col("data.title"), "_", " "), r"\s+", " ")).alias("title"),
-            col("data.comment").alias("comment"),
-            (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
-        )
-        unique_count = dup_parsed.dropDuplicates(["event_id"]).count()
+        dup_parsed = spark_streaming.parse_raw_events(dup_raw_df)
+        unique_rows = dup_parsed.dropDuplicates(["event_id"]).collect()
 
-        if unique_count == 2:
-            print("PASS: 4 input rows with duplicates became 2 unique rows")
+        event_ids = []
+        for row in unique_rows:
+            event_ids.append(row["event_id"])
+
+        if len(unique_rows) == 2 and "same-id-1" in event_ids and "en.wikipedia.org:200" in event_ids:
+            print("PASS: 4 input rows with duplicates became 2 unique rows (matching Marta's server:id fallback)")
             passed += 1
         else:
-            print(f"FAIL: expected 2 unique rows, got {unique_count}")
+            print(f"FAIL: expected 2 unique rows with fallback ID, got {event_ids}")
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 3: 5-minute tumbling window
+        # TEST 3: Missing bot flag (None != False) and missing title fallback
         # ------------------------------------------------------------
-        print("\n=== Test 3: 5-minute tumbling window ===")
+        print("\n=== Test 3: Missing bot flag and missing title fallback ===")
+
+        missing_fields_event = json.dumps({
+            "meta": {"id": "missing-meta-1", "dt": "2026-01-01T14:04:00+00:00"},
+            "id": 300,
+            "timestamp": 1767276240,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": None,
+            "title": "   ",
+            "comment": None,
+            "revision": {"old": 299, "new": 300},
+            "length": {"old": 100, "new": 150},
+        })
+
+        edge_raw_df = spark.createDataFrame([(missing_fields_event,)], ["raw_value"])
+        edge_checked = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(edge_raw_df))
+        edge_row = edge_checked.collect()[0]
+
+        if (
+            edge_row["error"] is None
+            and edge_row["bot"] is None
+            and edge_row["title"] == "missing-meta-1"
+            and edge_row["is_translation"] is False
+        ):
+            print("PASS: missing bot stays None (distinct from False) and blank title falls back to event_id")
+            passed += 1
+        else:
+            print("FAIL: missing bot or title fallback did not behave as expected")
+            print(edge_row)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 4: 5-minute tumbling window
+        # ------------------------------------------------------------
+        print("\n=== Test 4: 5-minute tumbling window ===")
 
         win_event_1 = json.dumps({
             "meta": {"id": "w-1", "dt": "2026-01-01T14:02:00+00:00"},
@@ -289,13 +286,8 @@ def main():
             [(win_event_1,), (win_event_2,), (win_event_3,), (win_event_4,)],
             ["raw_value"],
         )
-        events_df = win_input_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA)).select(
-            timestamp_seconds(col("data.timestamp")).alias("event_ts"),
-            col("data.bot").alias("bot"),
-            trim(regexp_replace(regexp_replace(col("data.title"), "_", " "), r"\s+", " ")).alias("title"),
-            when(lower(col("data.comment")).contains("translat"), True).otherwise(False).alias("is_translation"),
-            (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
-        )
+        events_df = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(win_input_df))
+        events_df = events_df.filter(col("error").isNull())
 
         tumbling_df = (
             events_df
@@ -326,9 +318,9 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 4: 2-minute session window (repeat edits on same page)
+        # TEST 5: 2-minute session window (repeat edits on same page)
         # ------------------------------------------------------------
-        print("\n=== Test 4: 2-minute session window ===")
+        print("\n=== Test 5: 2-minute session window ===")
 
         sessions_df = (
             events_df
@@ -337,6 +329,7 @@ def main():
                 count("*").alias("edit_count"),
                 count(when(col("bot") == True, 1)).alias("bot_edits"),
                 count(when(col("bot") == False, 1)).alias("human_edits"),
+                count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
             )
             .filter(col("edit_count") >= 2)
         )
@@ -349,6 +342,7 @@ def main():
             and session_rows[0]["edit_count"] == 2
             and session_rows[0]["bot_edits"] == 1
             and session_rows[0]["human_edits"] == 1
+            and session_rows[0]["unknown_bot_edits"] == 0
         ):
             print("PASS: session window caught Fixture Lake / Fixture_Lake burst (1 bot + 1 human)")
             passed += 1
@@ -357,9 +351,9 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 5: 10-minute sliding window (2-minute slide)
+        # TEST 6: 10-minute sliding window (2-minute slide)
         # ------------------------------------------------------------
-        print("\n=== Test 5: 10-minute sliding window (2-min slide) ===")
+        print("\n=== Test 6: 10-minute sliding window (2-min slide) ===")
 
         single_edit_df = events_df.filter(col("title") == "Other Page")
         sliding_df = (
@@ -378,16 +372,16 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 6: Revision schema, diff_success, prose_yield, and score
+        # TEST 7: Replay revision parsing, title normalization, per-bot metrics
         # ------------------------------------------------------------
-        print("\n=== Test 6: Revision schema and scoring ===")
+        print("\n=== Test 7: Replay revision parsing and per-bot metrics ===")
 
         rev_ok_prose = json.dumps({
             "schema_version": 1,
             "source": "replay",
             "event_id": "rev-1",
             "server_name": "en.wikipedia.org",
-            "title": "Fixture Lake",
+            "title": "Fixture_Lake",
             "namespace": 0,
             "timestamp": 1767276120,
             "bot": False,
@@ -406,7 +400,7 @@ def main():
             "source": "replay",
             "event_id": "rev-2",
             "server_name": "en.wikipedia.org",
-            "title": "Small Edit",
+            "title": "Small_Edit",
             "namespace": 0,
             "timestamp": 1767276130,
             "bot": True,
@@ -425,7 +419,7 @@ def main():
             "source": "replay",
             "event_id": "rev-3",
             "server_name": "en.wikipedia.org",
-            "title": "Failed Edit",
+            "title": "Failed_Edit",
             "namespace": 0,
             "timestamp": 1767276140,
             "bot": False,
@@ -440,25 +434,8 @@ def main():
             "after": None,
         })
 
-        rev_df = (
-            spark.createDataFrame([(rev_ok_prose,), (rev_ok_tiny,), (rev_failed,)], ["value"])
-            .select(from_json(col("value"), REVISION_SCHEMA).alias("r"))
-            .select(
-                col("r.source").alias("source"),
-                col("r.event_id").alias("event_id"),
-                col("r.title").alias("title"),
-                timestamp_seconds(col("r.timestamp")).alias("event_ts"),
-                col("r.bot").alias("bot"),
-                col("r.old_revision").alias("old_revision"),
-                col("r.new_revision").alias("new_revision"),
-                col("r.status").alias("status"),
-                col("r.removed_words").alias("removed_words"),
-                col("r.added_words").alias("added_words"),
-                col("r.size_band").alias("size_band"),
-                col("r.before").alias("before"),
-                col("r.after").alias("after"),
-            )
-        )
+        rev_raw_df = spark.createDataFrame([(rev_ok_prose,), (rev_ok_tiny,), (rev_failed,)], ["value"])
+        rev_df = spark_streaming.parse_revisions(rev_raw_df)
 
         # Save outputs into a small temporary test folder, then remove it after checking
         test_output_dir = os.path.join(current_dir, "_tmp_test_output")
@@ -479,21 +456,93 @@ def main():
 
         shutil.rmtree(test_output_dir)
 
+        expected_score_key = f"en.wikipedia.org:7002:{spark_streaming.model_version}"
         if (
             metrics["attempted"] == 3
             and metrics["fetched"] == 2
             and metrics["usable_prose"] == 1
             and metrics["diff_success"] == 0.667
             and metrics["prose_yield"] == 0.5
-            and scored_record["event_id"] == "rev-1"
+            and metrics["bot_attempted"] == 1
+            and metrics["bot_fetched"] == 1
+            and metrics["bot_diff_success"] == 1.0
+            and metrics["human_attempted"] == 2
+            and metrics["human_fetched"] == 1
+            and metrics["human_diff_success"] == 0.5
+            and scored_record["title"] == "Fixture Lake"
+            and scored_record["score_key"] == expected_score_key
+            and scored_record["end_to_end_delay"] is None
             and 0.0 <= scored_record["ai_score"] <= 1.0
         ):
-            print("PASS: revision metrics (diff_success=0.667, prose_yield=0.5) and scoring work")
+            print("PASS: replay revisions normalized title, computed per-bot metrics, set score_key, and left replay delay as None")
             passed += 1
         else:
-            print("FAIL: revision metrics or scored record mismatch")
+            print("FAIL: replay revision metrics or scored record mismatch")
             print("metrics:", metrics)
             print("scored:", scored_record)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 8: Live end_to_end_delay and high_score_share
+        # ------------------------------------------------------------
+        print("\n=== Test 8: Live end_to_end_delay and high_score_share ===")
+
+        recent_ts = int(time.time()) - 5
+        long_text = " ".join(["word"] * 50)  # placeholder score = 0.15 + 0.50 = 0.65 (>= 0.5)
+
+        live_rev = json.dumps({
+            "schema_version": 1,
+            "source": "live",
+            "event_id": "live-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Live_Article",
+            "namespace": 0,
+            "timestamp": recent_ts,
+            "bot": False,
+            "old_revision": 1001,
+            "new_revision": 1002,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 0,
+            "added_words": 50,
+            "size_band": "25–74",
+            "before": "Old line.",
+            "after": long_text,
+        })
+
+        live_rev_df = spark_streaming.parse_revisions(spark.createDataFrame([(live_rev,)], ["value"]))
+
+        if os.path.exists(test_output_dir):
+            shutil.rmtree(test_output_dir)
+        os.makedirs(test_output_dir, exist_ok=True)
+
+        spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
+        spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
+        spark_streaming.score_revisions(live_rev_df, batch_id=1)
+
+        with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+            live_metrics = json.loads(f.readline())
+
+        live_scored_file = os.path.join(spark_streaming.OUTPUT_DIR, "batch_1.jsonl")
+        with open(live_scored_file, "r", encoding="utf-8") as f:
+            live_record = json.loads(f.readline())
+
+        shutil.rmtree(test_output_dir)
+
+        delay = live_record["end_to_end_delay"]
+        if (
+            live_record["title"] == "Live Article"
+            and live_record["high_score"] is True
+            and delay is not None
+            and 0.0 <= delay <= 60.0
+            and live_metrics["human_high_score_share"] == 1.0
+        ):
+            print(f"PASS: live event computed real end_to_end_delay ({delay}s) and human_high_score_share=1.0")
+            passed += 1
+        else:
+            print("FAIL: live delay or high_score_share mismatch")
+            print("metrics:", live_metrics)
+            print("scored:", live_record)
             failed += 1
 
         # ------------------------------------------------------------
