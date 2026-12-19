@@ -15,7 +15,7 @@ A person can submit AI-revised prose from an ordinary account. A registered bot 
 | :--- | :--- | :--- |
 | A direct-feed Streamlit prototype. A recorded sample saw **30 events in 1.14 seconds**. | Whether the model holds up after human revision, and where ordinary bots confuse it. | Before-and-after text, model scores, and windowed comparisons of live edits. |
 
-**Prototype snapshot:** **26.4 events/s** · **11 bot-marked (37%)** · **19 unflagged (63%)**. These 30 events span several Wikimedia projects and action types. The study will count English Wikipedia prose edits separately. [Original snapshot](wiki_stream_overview.html#snapshot)
+**Prototype snapshot:** **26.4 events/s** · **11 bot-marked (37%)** · **19 unflagged (63%)**. These 30 events span several Wikimedia projects and action types. The study will count English Wikipedia prose edits separately. [Original snapshot](exploration/wiki_stream_overview.html#snapshot)
 
 ---
 
@@ -141,7 +141,7 @@ Report counts and metrics per dataset. GEN and MixSet cover general rewriting, w
 
 ### Diff-enrichment pilot
 
-The [one-minute live run](pilot_results.json) fetched all **34/34** sampled diffs. The prose filter kept **0/14** bot-marked diffs and **3/20 (15%)** unflagged diffs. That gives **zero size-matched pairs** in this run. The **30 comparable prose diffs per group** target remains open.
+The [one-minute live run](exploration/pilot_results.json) fetched all **34/34** sampled diffs. The prose filter kept **0/14** bot-marked diffs and **3/20 (15%)** unflagged diffs. That gives **zero size-matched pairs** in this run. The **30 comparable prose diffs per group** target remains open.
 
 Click through [the pilot script](pilot_diff.py) or rerun it from the project directory. It only needs Python 3 and network access. Use an email or public project URL as the Wikimedia request contact.
 
@@ -159,47 +159,46 @@ From the directory containing the project scripts, use a Python environment with
 
 ```bash
 python3 -m pip install streamlit
-python3 -m streamlit run live_dashboard.py
+python3 -m streamlit run dashboard/live_dashboard.py
 ```
 
 To capture a short source sample or follow edits in the terminal:
 
 ```bash
-python3 explore_stream.py
-python3 live.py
+python3 exploration/explore_stream.py
+python3 exploration/live.py
 ```
 
 | Current files | Purpose |
 |---|---|
-| [`explore_stream.py`](explore_stream.py) | Samples 30 source events and summarizes their behavior. |
-| [`live.py`](live.py) | Prints recent changes in the terminal. |
-| [`live_dashboard.py`](live_dashboard.py) | Displays descriptive live metrics directly from Wikimedia. |
-| [`wiki_stream_overview.html`](wiki_stream_overview.html) | Records the original architecture sketch and sample. |
+| [`exploration/explore_stream.py`](exploration/explore_stream.py) | Samples 30 source events and summarizes their behavior. |
+| [`exploration/live.py`](exploration/live.py) | Prints recent changes in the terminal. |
+| [`dashboard/live_dashboard.py`](dashboard/live_dashboard.py) | Displays descriptive live metrics directly from Wikimedia. |
+| [`exploration/wiki_stream_overview.html`](exploration/wiki_stream_overview.html) | Records the original architecture sketch and sample. |
 
 ### Open Step 2 · Live diffs
 
-Run the second dashboard alongside the original on a different port:
+Run the second dashboard alongside the original on a different port (from the repository root):
 
 ```bash
 python3 -m pip install 'streamlit>=1.51,<2'
-python3 -m streamlit run live_diff_dashboard.py --server.port 8502
+PYTHONPATH=. python3 -m streamlit run dashboard/live_diff_dashboard.py --server.port 8502
 ```
 
-[Step 2](live_diff_dashboard.py) opens on **Page Activity**. Follow bot-marked actions after unflagged actions on the same page, page deletions or net byte decreases under ten minutes after the last edit or creation, and rapid repeats by the same bot. Use the linked revisions and logs to inspect each sequence. The edition overview ranks by page actions, bot-marked actions, or bot share. Select an edition to see its action breakdown, how much activity comes from its leading bot accounts, and recent events with source links. Percentages describe the observation window and must be read alongside counts.
+[Step 2](dashboard/live_diff_dashboard.py) opens on **Page Activity**. Follow bot-marked actions after unflagged actions on the same page, page deletions or net byte decreases under ten minutes after the last edit or creation, and rapid repeats by the same bot. Use the linked revisions and logs to inspect each sequence. The edition overview ranks by page actions, bot-marked actions, or bot share. Select an edition to see its action breakdown, how much activity comes from its leading bot accounts, and recent events with source links. Percentages describe the observation window and must be read alongside counts.
 
 The **Revision Comparison** tab shows which sampled English Wikipedia revisions were retrieved, which contain prose changes, and how many edits from the two groups could be paired by size. It also shows the sampled before-and-after lines. It refreshes every two seconds and uses five UTC minute bins based on arrival time. A bounded background worker samples both groups and backs off on API limits. Set `WIKIMEDIA_CONTACT` to override the project URL in the Wikimedia request contact. The dashboard shares the pilot’s diff and prose rules. It shows enrichment results before the Kafka, Spark, and ML integration.
 
-### Start Kafka
+### Start Kafka & Spark
 
-From the repository root:
+From the repository root (using the unified [`docker-compose.yml`](docker-compose.yml)):
 
 ```bash
-cd kafka
 docker compose --profile live up --build -d
 docker compose --profile live logs -f producer revisions
 ```
 
-The [Kafka handoff](kafka/README.md) includes host and container broker addresses, topic schemas, retention, recovery behavior, and an offline replay path. Spark can use raw page events and sampled revision comparisons as separate inputs. The project still needs the Spark job, its `spark-submit` command, and a dashboard connected to Spark’s output.
+The [Kafka handoff](kafka/README.md) documents broker addresses, topic schemas, retention, recovery behavior, and the offline replay path. The [Spark Structured Streaming guide](spark/README.md) documents `spark/spark_streaming.py`, its `spark-submit` command, replay/checkpoint recovery, and all automated tests. Next up: training the offline ML models in `ml/` and connecting the Streamlit dashboard directly to Spark's output.
 
 ---
 
@@ -218,7 +217,7 @@ The [Kafka handoff](kafka/README.md) includes host and container broker addresse
 - [ ] Gather a larger matched prose sample before comparing live score distributions.
 - [ ] Train and evaluate the text baseline and revision comparison.
 - ✅ **Done** · Provide Kafka ingestion, sampled revision comparisons, and replay topics for the Spark handoff.
-- [ ] Connect Spark Structured Streaming, the model, and the dashboard to the Kafka inputs.
-- [ ] Verify replay, restart behavior and late-event handling.
-- [ ] Verify and document the `spark-submit` and integrated dashboard commands from a clean checkout.
+- ✅ **Done** · Connect Spark Structured Streaming to Kafka raw & revisions topics and verify replay, checkpoint restart, and late-event watermark handling.
+- [ ] Plug the trained ML models into Spark and connect the Streamlit dashboard to Spark's output.
+- [ ] Verify the final end-to-end `spark-submit` + integrated dashboard run from a clean checkout.
 - [ ] Submit the final code, README and `report.pdf` on `main`. Both partners work on individual branches and document their contributions with regular commits.

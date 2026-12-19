@@ -1,44 +1,56 @@
 # Spark Structured Streaming Part
 
-This is my part of the project (*The Edit Between*): reading Marta's raw Wikimedia events and pre-fetched revision diffs from Kafka with Spark Structured Streaming, cleaning and deduplicating the stream, computing event-time windows, and saving scored edits and metrics for the dashboard.
+This is my part of the project (*The Edit Between*): reading Marta's raw Wikimedia events and pre-fetched revision diffs from Kafka with Spark Structured Streaming, cleaning and deduplicating the stream, computing event-time windows, and saving idempotent scored edits and metrics for the dashboard.
 
 ## What Spark does here
 
 Wikimedia's live stream sends around 25-30 events per second across all languages, talk pages, logs, and categories, and it does not include the actual text of each edit.
 
-In `spark_streaming.py`, Spark reads directly from Marta's Kafka topics (`kafka/README.md`) — `wiki.recentchange.raw.v1` for raw events and `wiki.recentchange.revisions.v1` for pre-fetched diffs — so Spark does not call the MediaWiki API a second time:
+In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and reads directly from Marta's Kafka topics (`kafka/README.md`) — `wiki.recentchange.raw.v1` for raw events and `wiki.recentchange.revisions.v1` for pre-fetched diffs — with `maxOffsetsPerTrigger` (default `5000`) for backpressure, so Spark never calls the MediaWiki API a second time:
 
-1. **Filters and cleans English Wikipedia article edits:** Reads `wiki.recentchange.raw.v1`, uses the JSON `timestamp` (Unix seconds) as event time (falling back to `meta.dt`), normalizes article titles (`_` -> space, collapses extra spaces, falls back to `event_id` if blank), and keeps only `en.wikipedia.org` edits with `type == "edit"`, `namespace == 0`, and two distinct positive revision IDs. A missing `bot` flag stays `null` (kept distinct from `false`). Rejected or non-article events are saved to `output/invalid_events/` with the reason.
-2. **Handles event time and duplicates:** Uses a **2-minute watermark** and bounded deduplication (`dropDuplicatesWithinWatermark`) — by `meta.id` (falling back to `server_name:id`, matching `kafka/pipeline.py`) on raw events, and by `(event_id, new_revision)` on revision diffs.
-3. **Scores pre-fetched diffs and tracks retrieval health:** Reads `wiki.recentchange.revisions.v1`, normalizes titles here as well, computes overall and per-group (`bot` vs `human`) `diff_success`, `prose_yield`, and `high_score_share`, attaches an idempotent `score_key` (`server_name:new_revision:model_version`), and computes `end_to_end_delay` on live events (left `null` on replay fixtures). Right now `ai_score` uses a simple placeholder (`fallback-v0`) until we plug in the trained ML model (`model/ai_detector.joblib`).
-4. **Three event-time windows:**
-   - **5-minute tumbling windows** (`update` mode) by `bot` flag: counts total edits, edits whose comment mentions `"translat"`, and average byte change.
+1. **Filters, cleans, and separates true DLQ from normal traffic:** Reads `wiki.recentchange.raw.v1`, uses positive Unix `timestamp` seconds as event time (falling back to `meta.dt`), normalizes article titles (`_` -> space, collapses spaces, falls back to `event_id` if blank), and keeps only `en.wikipedia.org` article edits (`type == "edit"`, `namespace == 0`) with two distinct positive revision IDs. A missing `bot` flag stays `null` (kept distinct from `false`). Every batch's stage counts (`received`, `valid_enwiki_edits`, `filtered_non_enwiki`, `invalid_json`, `missing_server_name`, `bad_timestamp_or_revision`) are written to `output/stage_counts.jsonl`, while only genuinely malformed/broken records go to `output/invalid_events/`.
+2. **Handles event time and duplicates:** Uses a **2-minute watermark** and bounded deduplication (`dropDuplicatesWithinWatermark`) on raw events — by `meta.id`, falling back to `server_name:id`, then `sha2(raw_value, 256)` (matching `kafka/pipeline.py`). On pre-fetched revisions, uses a wider **15-minute watermark** (`REVISIONS_WATERMARK`) so MediaWiki 120-second rate-limit backoffs never drop delayed diffs, deduplicating by `(event_id, new_revision)`.
+3. **Scores pre-fetched diffs with real on-disk idempotency:** Reads `wiki.recentchange.revisions.v1`, normalizes titles here too, keeps full 1,600-character `before_text`/`after_text` excerpts, marks pure deletions (`after == ""`) with `deletion_only = true` and `ai_score = null`, tracks overall `diff_success` and `prose_yield` plus per-group (`bot` vs `human`) `diff_success` and `high_score_share`, and computes `end_to_end_delay` on live events (left `null` on replay fixtures). Scored edits are upserted by `score_key` (`server_name:new_revision:model_version`) into `output/scored_edits/scores.jsonl`, failed diff retrievals go to `output/scored_edits/failed_revisions.jsonl`, and `output/batch_metrics.jsonl` is upserted by `batch_id`. Right now `ai_score` uses a placeholder (`fallback-v0`) and configurable `AI_THRESHOLD` (default `0.5`) until we plug in the trained ML model (`ml/ai_detector.joblib`).
+4. **Event-time windows (merged across batches + atomic writes):**
+   - **5-minute tumbling windows** (`update` mode) by `bot` flag: total edits, edits whose comment mentions `"translat"`, and average byte change.
    - **2-minute session windows** (`append` mode) per normalized article `title`: catches repeat-edit bursts (`edit_count >= 2`) and separates `bot_edits`, `human_edits`, and `unknown_bot_edits`.
    - **10-minute sliding windows** (2-minute slide, `update` mode) by `bot` flag for smoother moving edit trends.
+   - **5-minute event-time score windows** (`latest_score_windows.json`) grouped by `(window, bot, size_band)` reconciled directly from `scores.jsonl` (`prose_count`, `scored_count`, `deletion_only_count`, `high_score_share`, `avg_ai_score`, `avg_delay_sec`).
+   - All window JSON/JSONL files are merged across micro-batches, preserve `null` keys, use UTC `...Z` timestamps, tag buckets as `"provisional"` vs `"closed"` (`window.end <= max_event_ts - 2 min`), and write atomically via `.tmp` + `os.replace()`.
 
 ## Files in `spark/`
 
 - `spark_schema.py` — explicit Spark schemas for both Kafka topics (`EVENT_SCHEMA` for raw events and `REVISION_SCHEMA` for pre-fetched revision diffs).
 - `spark_streaming.py` — main Spark Structured Streaming job (automatically selects the Kafka connector jar matching PySpark 3.5.x or 4.x).
-- `test_spark_pipeline.py` — offline test script (8 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, missing flags, all 3 windows, and revision scoring.
+- `requirements.txt` — Python dependencies needed to run Spark and the test scripts on the host (`pyspark`, `kafka-python`).
+- `test_spark_pipeline.py` — offline unit test script (12 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, score windows, and pure deletions.
+- `test_streaming_recovery.py` — real offline Structured Streaming test (2 tests, no Docker or Kafka needed) using `readStream` + `availableNow=True` to verify watermark late-event dropping, cross-batch deduplication, session-window closing, and checkpoint stop/restart recovery.
 - `test_kafka_integration.py` — integration test (4 checks) verifying the 4 Docker Kafka topics and reading/cleaning the replay fixture with Spark.
-- `test_late_events.py` — test producer that sends malformed JSON, non-English edits, duplicates, a session burst, and late events (1 min inside vs 5 min outside the 2-minute watermark).
+- `test_late_events.py` — live Kafka test producer that sends malformed JSON, non-English edits, duplicates, a session burst `[T, T+2m30s)`, late events (1 min inside vs 5 min outside the 2-minute watermark), and `+5 min` / follow-up nudges to close the session window.
 
 Shared files at the repository root used by Spark:
-- `../docker-compose.yml` — unified Compose file for Kafka (`127.0.0.1:19092` / `kafka:29092`), topics, workers, and Spark (`8080` UI / `7077` master).
+- `../docker-compose.yml` — unified Compose file for Kafka (`127.0.0.1:19092` / `kafka:29092`), topics, workers, and a Spark standalone cluster (`spark` Master UI on `8080` / `7077` + `spark-worker`).
 - `../.gitignore` — ignores `checkpoints/`, `output/`, and `__pycache__/`.
 
 ## What gets saved in `output/`
 
 When `spark_streaming.py` runs, it writes under `OUTPUT_BASE` (default `output/`):
-- `output/invalid_events/invalid_batch_<id>.jsonl` — skipped/non-article events and why they were excluded.
-- `output/scored_edits/batch_<id>.jsonl` — usable prose diffs with `score_key`, `before_text`, `after_text`, normalized `title`, `bot`, `removed_words`, `added_words`, `size_band`, `ai_score`, `high_score`, and `end_to_end_delay`.
-- `output/batch_metrics.jsonl` — per-batch retrieval and scoring stats (`diff_success`, `prose_yield`, plus bot vs human breakdown and `high_score_share`).
-- `output/window_metrics/latest_windows.json` — latest 5-minute tumbling window table by `bot` flag (for the Streamlit dashboard).
-- `output/window_metrics/latest_sessions.json` — repeat-edit bursts (`edit_count >= 2`) from the 2-minute session windows.
-- `output/window_metrics/latest_sliding.json` — latest 10-minute sliding window rows (2-minute slide).
+- `output/stage_counts.jsonl` — per-batch reconciliation counts (`received`, `valid_enwiki_edits`, `filtered_non_enwiki`, `invalid_total`).
+- `output/invalid_events/invalid_batch_<id>.jsonl` — genuinely malformed or broken records only (normal filtered traffic is counted in `stage_counts.jsonl` instead).
+- `output/scored_edits/scores.jsonl` — deduplicated master file of usable prose diffs upserted by `score_key` (with full 1,600-char `before_text`/`after_text`, normalized `title`, `bot`, `size_band`, `deletion_only`, `ai_score`, `high_score`, `threshold`, `end_to_end_delay`).
+- `output/scored_edits/failed_revisions.jsonl` — failed MediaWiki diff retrievals for dashboard inspection.
+- `output/batch_metrics.jsonl` — per-batch retrieval and scoring stats upserted by `batch_id` (`diff_success`, `prose_yield`, plus bot vs human breakdown and `high_score_share`).
+- `output/window_metrics/latest_windows.json` — merged 5-minute tumbling windows by `bot` flag (`provisional` vs `closed`).
+- `output/window_metrics/latest_sessions.json` — accumulated closed repeat-edit bursts (`edit_count >= 2`) from the 2-minute session windows.
+- `output/window_metrics/latest_sliding.json` — merged 10-minute sliding windows (2-minute slide, `provisional` vs `closed`).
+- `output/window_metrics/latest_score_windows.json` — 5-minute event-time score summaries grouped by `bot` and `size_band`.
 
 ## How to run it
+
+Install the host Python dependencies once (from the repository root):
+```bash
+python3 -m pip install -r spark/requirements.txt
+```
 
 ### Live stream
 
@@ -49,11 +61,12 @@ docker compose --profile live up --build -d
 
 Run Spark against the live Kafka topics (`127.0.0.1:19092`):
 ```bash
-rm -rf checkpoints/live output/live
 CHECKPOINT_DIR=checkpoints/live OUTPUT_BASE=output/live python3 spark/spark_streaming.py
 ```
 
-Or run with `spark-submit` (pass the Kafka connector package matching your Spark version — e.g. `2.13:4.1.1` for Spark 4.1.1, or `2.12:3.5.3` for Spark 3.5.3):
+*(To start completely fresh instead of resuming from the saved checkpoint, delete `checkpoints/live` and `output/live` first. Restarting without deleting checkpoints resumes cleanly from saved Kafka offsets.)*
+
+Or run with `spark-submit` (pass the Kafka connector package matching your local Spark version — e.g. `2.13:4.1.1` for Spark 4.1.1, or `2.12:3.5.3` for Spark 3.5.3):
 ```bash
 CHECKPOINT_DIR=checkpoints/live OUTPUT_BASE=output/live \
 spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1 spark/spark_streaming.py
@@ -61,9 +74,9 @@ spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1 spark/s
 
 ### Offline replay fixture
 
-To test without hitting Wikimedia, start Kafka + Spark, create the topics, and load Marta's 6-event replay fixture:
+To test without hitting Wikimedia, start Kafka + Spark cluster, create the topics, and load Marta's 6-event replay fixture:
 ```bash
-docker compose up -d --wait kafka spark
+docker compose up -d --wait kafka spark spark-worker
 docker compose run --rm --no-deps topics
 docker compose run --rm --no-deps --build producer replay
 ```
@@ -83,17 +96,22 @@ Press `Ctrl+C` to stop Spark cleanly.
 
 ## How to run the tests
 
-1. **Offline Spark tests (no Docker or Kafka required):**
+1. **Offline unit tests (12 checks, no Docker or Kafka required):**
 ```bash
 python3 spark/test_spark_pipeline.py
 ```
 
-2. **Kafka + Spark integration test (requires Docker Kafka + replay fixture loaded):**
+2. **Real Structured Streaming watermark & checkpoint recovery tests (2 checks, no Docker or Kafka required):**
+```bash
+python3 spark/test_streaming_recovery.py
+```
+
+3. **Kafka + Spark integration test (4 checks, requires Docker Kafka + replay fixture loaded):**
 ```bash
 python3 spark/test_kafka_integration.py
 ```
 
-3. **Late events, watermark, and session-burst test:**
+4. **Live late-events, watermark, and session-burst producer:**
 Start `spark/spark_streaming.py` on the replay topic in one terminal, then run in a second terminal:
 ```bash
 python3 spark/test_late_events.py
