@@ -153,6 +153,7 @@ def main():
         .master("local[1]")
         .appName("TestStreamingRecovery")
         .config("spark.sql.shuffle.partitions", "2")
+        .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )

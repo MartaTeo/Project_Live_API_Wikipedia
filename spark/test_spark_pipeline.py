@@ -28,6 +28,7 @@ def main():
         SparkSession.builder
         .master("local[1]")
         .appName("TestSparkPipeline")
+        .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )
@@ -867,6 +868,154 @@ def main():
             print("final_metrics:", len(final_metrics))
             print("final_scores:", final_scores)
             print("leftover_tmp:", leftover_tmp)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 11: SQL NULL logic, timestamp <= 0, and sha2 event_id fallback
+        # ------------------------------------------------------------
+        print("\n=== Test 11: SQL NULL validation, timestamp <= 0, and sha2 fallback ===")
+
+        missing_server_event = json.dumps({
+            "meta": {"id": "no-srv-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 1,
+            "timestamp": 1767276120,
+            "server_name": None,
+            "type": "edit",
+            "namespace": 0,
+        })
+
+        null_type_event = json.dumps({
+            "meta": {"id": "null-type-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 2,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": None,
+            "namespace": 0,
+            "bot": False,
+            "title": "Null Type Page",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        null_ns_event = json.dumps({
+            "meta": {"id": "null-ns-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 3,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": None,
+            "bot": False,
+            "title": "Null NS Page",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        zero_ts_with_meta_dt = json.dumps({
+            "meta": {"id": "zero-ts-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 4,
+            "timestamp": 0,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Zero TS Page",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        neg_ts_no_meta_dt = json.dumps({
+            "meta": {"id": "neg-ts-1", "dt": None},
+            "id": 5,
+            "timestamp": -5,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Neg TS Page",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        no_ids_event_1 = json.dumps({
+            "meta": {"id": None, "dt": "2026-01-01T14:02:00+00:00"},
+            "id": None,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "No ID Page 1",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        no_ids_event_2 = json.dumps({
+            "meta": {"id": None, "dt": "2026-01-01T14:02:00+00:00"},
+            "id": None,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "No ID Page 2",
+            "revision": {"old": 12, "new": 13},
+        })
+
+        edge_df = spark.createDataFrame(
+            [
+                (missing_server_event,),
+                (null_type_event,),
+                (null_ns_event,),
+                (zero_ts_with_meta_dt,),
+                (neg_ts_no_meta_dt,),
+                (no_ids_event_1,),
+                (no_ids_event_2,),
+            ],
+            ["raw_value"],
+        )
+        edge_rows = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(edge_df)).collect()
+
+        r_no_srv = edge_rows[0]
+        r_null_type = edge_rows[1]
+        r_null_ns = edge_rows[2]
+        r_zero_ts = edge_rows[3]
+        r_neg_ts = edge_rows[4]
+        r_no_id_1 = edge_rows[5]
+        r_no_id_2 = edge_rows[6]
+
+        # Also check parse_revisions treats timestamp=0 as None (not 1970-01-01)
+        zero_ts_rev = json.dumps({
+            "schema_version": 1,
+            "source": "live",
+            "event_id": "rev-zero-ts",
+            "server_name": "en.wikipedia.org",
+            "title": "Zero_TS_Rev",
+            "namespace": 0,
+            "timestamp": 0,
+            "bot": False,
+            "old_revision": 100,
+            "new_revision": 101,
+            "status": "fetched",
+        })
+        zero_ts_rev_row = spark_streaming.parse_revisions(
+            spark.createDataFrame([(zero_ts_rev,)], ["value"])
+        ).collect()[0]
+
+        if (
+            r_no_srv["error"] == "missing server_name"
+            and r_null_type["error"] == "not enwiki article edit"
+            and r_null_ns["error"] == "not enwiki article edit"
+            and r_zero_ts["error"] is None
+            and spark_streaming.format_utc(r_zero_ts["event_ts"]) == "2026-01-01T14:02:00Z"
+            and r_neg_ts["error"] == "missing or invalid timestamp/revision"
+            and r_neg_ts["event_ts"] is None
+            and r_no_id_1["error"] is None
+            and r_no_id_2["error"] is None
+            and len(r_no_id_1["event_id"]) == 64
+            and r_no_id_1["event_id"] != r_no_id_2["event_id"]
+            and zero_ts_rev_row["event_ts"] is None
+        ):
+            print("PASS: SQL null type/namespace rejected, timestamp <= 0 handled, and sha2 fallback kept events distinct")
+            passed += 1
+        else:
+            print("FAIL: Test 11 edge-case check failed")
+            print(edge_rows)
+            print("zero_ts_rev_row:", zero_ts_rev_row)
             failed += 1
 
         # ------------------------------------------------------------

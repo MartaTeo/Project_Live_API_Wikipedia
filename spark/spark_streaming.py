@@ -13,11 +13,13 @@ from pyspark.sql.functions import (
     concat,
     count,
     from_json,
+    get_json_object,
     lit,
     lower,
     max as spark_max,
     regexp_replace,
     session_window,
+    sha2,
     timestamp_seconds,
     trim,
     when,
@@ -98,18 +100,21 @@ def parse_raw_events(raw_df):
         (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
     )
 
-    # Step 2: Build event_id (prefer meta.id; fallback to "server_name:id", matching kafka/pipeline.py)
+    # Step 2: Build event_id matching kafka/pipeline.py (meta.id -> "server_name:id" -> sha256)
     fallback_id = concat(col("server_name"), lit(":"), col("wiki_id"))
+    hash_id = sha2(col("raw_value"), 256)
     parsed_df = parsed_df.withColumn(
         "event_id",
         when((col("meta_id").isNotNull()) & (col("meta_id") != ""), col("meta_id"))
-        .otherwise(fallback_id),
+        .when(fallback_id.isNotNull(), fallback_id)
+        .otherwise(hash_id),
     )
 
-    # Step 3: Build event_ts from Unix seconds (matching kafka/README.md), fallback to meta.dt
+    # Step 3: Build event_ts from positive Unix seconds (matching kafka/pipeline.py), fallback to meta.dt
+    unix_ts = when(col("raw_timestamp") > 0, timestamp_seconds(col("raw_timestamp")))
     parsed_df = parsed_df.withColumn(
         "event_ts",
-        coalesce(timestamp_seconds(col("raw_timestamp")), col("meta_dt").cast("timestamp")),
+        coalesce(unix_ts, col("meta_dt").cast("timestamp")),
     )
 
     # Step 4: Normalize the article title ("Fixture_Lake" -> "Fixture Lake")
@@ -135,15 +140,19 @@ def validate_raw_events(parsed_df):
     """Tag rejected/non-article events with an error reason; keep valid enwiki article edits."""
     checked_df = parsed_df.withColumn(
         "error",
-        when(col("data").isNull() | col("server_name").isNull(), "invalid JSON")
+        when(col("data").isNull() | get_json_object(col("raw_value"), "$").isNull(), "invalid JSON")
+        .when(col("server_name").isNull(), "missing server_name")
         .when(
             (col("server_name") != "en.wikipedia.org")
+            | col("event_type").isNull()
             | (col("event_type") != "edit")
+            | col("namespace").isNull()
             | (col("namespace") != 0),
             "not enwiki article edit",
         )
         .when(
-            col("event_ts").isNull()
+            col("event_id").isNull()
+            | col("event_ts").isNull()
             | col("rev_old").isNull()
             | col("rev_new").isNull()
             | (col("rev_old") <= 0)
@@ -165,7 +174,7 @@ def parse_revisions(rev_raw_df):
         col("r.event_id").alias("event_id"),
         col("r.server_name").alias("server_name"),
         col("r.title").alias("raw_title"),
-        timestamp_seconds(col("r.timestamp")).alias("event_ts"),
+        when(col("r.timestamp") > 0, timestamp_seconds(col("r.timestamp"))).alias("event_ts"),
         col("r.bot").alias("bot"),
         col("r.old_revision").alias("old_revision"),
         col("r.new_revision").alias("new_revision"),
@@ -666,6 +675,7 @@ def main():
         .appName("WikiEditStreaming")
         .config("spark.jars.packages", KAFKA_PACKAGE)
         .config("spark.sql.shuffle.partitions", "4")
+        .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )

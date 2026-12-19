@@ -73,6 +73,7 @@ def main():
         .master("local[1]")
         .appName("TestKafkaSparkIntegration")
         .config("spark.jars.packages", KAFKA_PACKAGE)
+        .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )
