@@ -1,26 +1,39 @@
-import html
 import json
 import os
-import re
 import time
-import urllib.request
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, from_json, lower, session_window, struct, to_json, when, window
-from spark_schema import EVENT_SCHEMA
+from pyspark.sql.functions import (
+    avg,
+    coalesce,
+    col,
+    concat,
+    count,
+    from_json,
+    lit,
+    lower,
+    regexp_replace,
+    session_window,
+    timestamp_seconds,
+    trim,
+    when,
+    window,
+)
+from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
 
-KAFKA_SERVER = "localhost:9092"
-RAW_TOPIC = "wikimedia-raw"
-INVALID_TOPIC = "wikimedia-invalid"
+# Match Marta's Kafka handoff settings in kafka/README.md
+# (can be overridden with env vars to test replay topics easily)
+KAFKA_SERVER = os.getenv("KAFKA_BOOTSTRAP", "127.0.0.1:19092")
+RAW_TOPIC = os.getenv("RAW_TOPIC", "wiki.recentchange.raw.v1")
+REVISIONS_TOPIC = os.getenv("REVISIONS_TOPIC", "wiki.recentchange.revisions.v1")
+STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")
 
 MODEL_PATH = "model/ai_detector.joblib"
 OUTPUT_DIR = "output/scored_edits"
+INVALID_DIR = "output/invalid_events"
 WINDOW_DIR = "output/window_metrics"
 METRICS_FILE = "output/batch_metrics.jsonl"
 
-# Wikimedia asks for a project link in User-Agent so requests are not blocked with HTTP 429
-USER_AGENT = "WikiStreamingProject/1.0 (https://github.com/MartaTeo/Project_Live_API_Wikipedia)"
-
-# Load the trained model if we have it; otherwise use a simple placeholder score for now
+# Load the trained ML model if it exists; otherwise use a simple placeholder score for now
 model = None
 model_version = "fallback-v0"
 if os.path.exists(MODEL_PATH):
@@ -29,75 +42,55 @@ if os.path.exists(MODEL_PATH):
     model_version = "tfidf-v1"
 
 
-def clean_html(raw_text):
-    if not raw_text:
-        return ""
-    text = html.unescape(raw_text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
-
-
-def get_diff(rev_old, rev_new):
-    url = (
-        "https://en.wikipedia.org/w/api.php?action=compare"
-        + f"&fromrev={int(rev_old)}&torev={int(rev_new)}&format=json"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-
-    with urllib.request.urlopen(req, timeout=5) as response:
-        body = response.read().decode("utf-8", errors="replace")
-        data = json.loads(body)
-
-    diff_html = data.get("compare", {}).get("*", "")
-
-    deleted_parts = re.findall(r'<td class="diff-deletedline[^"]*"><div>(.*?)</div></td>', diff_html)
-    added_parts = re.findall(r'<td class="diff-addedline[^"]*"><div>(.*?)</div></td>', diff_html)
-
-    before_text = clean_html(" ".join(deleted_parts))
-    after_text = clean_html(" ".join(added_parts))
-    return before_text, after_text
-
-
 def predict_ai_score(text):
     if model is not None:
         prob = model.predict_proba([text])[0][1]
         return float(prob)
 
     # Simple placeholder score until the offline ML model is added
-    word_count = len(text.split())
+    word_count = len((text or "").split())
     score = 0.15 + 0.01 * min(word_count, 80)
     return round(min(0.95, score), 3)
 
 
-def process_batch(batch_df, batch_id):
+def save_invalid(batch_df, batch_id):
+    if batch_df.isEmpty():
+        return
+
+    os.makedirs(INVALID_DIR, exist_ok=True)
+    rows = batch_df.select("raw_value", "error").collect()
+
+    out_path = os.path.join(INVALID_DIR, f"invalid_batch_{batch_id}.jsonl")
+    with open(out_path, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps({"raw_value": row["raw_value"], "error": row["error"]}, ensure_ascii=False) + "\n")
+
+    print(f"Invalid/skipped events (batch {batch_id}): saved {len(rows)} rows -> {out_path}")
+
+
+def score_revisions(batch_df, batch_id):
     if batch_df.isEmpty():
         return
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
+    rows = batch_df.collect()
 
-    # Only fetch up to 5 diffs per batch so we don't overload Wikipedia's API
-    rows = batch_df.limit(5).collect()
     attempted = len(rows)
     fetched = 0
     results = []
 
     for row in rows:
-        try:
-            before_txt, after_txt = get_diff(row["rev_old"], row["rev_new"])
+        if row["status"] == "fetched":
             fetched += 1
-        except Exception as err:
-            print(f"Batch {batch_id}: could not fetch diff for rev {row['rev_new']} ({err})")
-            time.sleep(0.5)
+        else:
             continue
 
-        # Short pause between API calls to avoid HTTP 429 rate limits
-        time.sleep(0.4)
-
-        # Skip tiny edits (typos, single numbers) that have fewer than 5 words
-        if len(after_txt.split()) < 5:
+        # Only score diffs that Marta's worker marked as usable prose (size_band is not None)
+        if row["size_band"] is None:
             continue
 
+        after_txt = row["after"] or ""
+        before_txt = row["before"] or ""
         score = predict_ai_score(after_txt)
 
         if row["event_ts"] is not None:
@@ -107,19 +100,17 @@ def process_batch(batch_df, batch_id):
             event_time_str = None
             delay_sec = None
 
-        comment_txt = ""
-        if row["comment"] is not None:
-            comment_txt = row["comment"]
-
         record = {
+            "event_id": row["event_id"],
+            "source": row["source"],
             "event_ts": event_time_str,
             "title": row["title"],
-            "page_id": row["page_id"],
-            "rev_old": row["rev_old"],
-            "rev_new": row["rev_new"],
-            "bot": bool(row["bot"]),
-            "comment": comment_txt[:200],
-            "is_translation": bool(row["is_translation"]),
+            "old_revision": row["old_revision"],
+            "new_revision": row["new_revision"],
+            "bot": row["bot"],
+            "removed_words": row["removed_words"],
+            "added_words": row["added_words"],
+            "size_band": row["size_band"],
             "before_text": before_txt[:400],
             "after_text": after_txt[:400],
             "ai_score": round(score, 3),
@@ -161,7 +152,7 @@ def process_batch(batch_df, batch_id):
                 f.write(json.dumps(item, ensure_ascii=False) + "\n")
 
     print(
-        f"Batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
+        f"Revisions batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
         f"| diff_success={diff_success}, prose_yield={prose_yield}"
     )
 
@@ -174,7 +165,6 @@ def save_windows(batch_df, batch_id):
     batch_df.show(truncate=False)
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
-
     records = []
     for line in batch_df.toJSON().collect():
         records.append(json.loads(line))
@@ -192,7 +182,7 @@ def save_sessions(batch_df, batch_id):
     if batch_df.isEmpty():
         return
 
-    # Only show articles edited at least twice inside the same 2-minute session
+    # Only keep pages edited at least twice inside the same 2-minute session
     bursts_df = batch_df.filter(col("edit_count") >= 2)
     if bursts_df.isEmpty():
         return
@@ -201,7 +191,6 @@ def save_sessions(batch_df, batch_id):
     bursts_df.show(truncate=False)
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
-
     records = []
     for line in bursts_df.toJSON().collect():
         records.append(json.loads(line))
@@ -220,7 +209,6 @@ def save_sliding(batch_df, batch_id):
         return
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
-
     records = []
     for line in batch_df.toJSON().collect():
         records.append(json.loads(line))
@@ -241,94 +229,77 @@ def main():
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )
-    # Use ERROR log level so Spark internal checkpoint warnings don't clutter the terminal
     spark.sparkContext.setLogLevel("ERROR")
 
-    # Step 1: Read raw messages from Kafka
-    kafka_df = (
+    # ------------------------------------------------------------
+    # Part A: Read raw Wikimedia events from Marta's raw topic
+    # ------------------------------------------------------------
+    raw_kafka_df = (
         spark.readStream
         .format("kafka")
         .option("kafka.bootstrap.servers", KAFKA_SERVER)
         .option("subscribe", RAW_TOPIC)
-        .option("startingOffsets", "latest")
+        .option("startingOffsets", STARTING_OFFSETS)
         .load()
     )
-    raw_df = kafka_df.select(col("value").cast("string").alias("raw_value"))
-
-    # Step 2: Parse JSON using our schema and extract the fields we need
+    raw_df = raw_kafka_df.select(col("value").cast("string").alias("raw_value"))
     json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
 
+    # Use JSON 'timestamp' (Unix seconds) as event time, matching kafka/README.md
     parsed_df = json_df.select(
         col("raw_value"),
         col("data"),
-        col("data.meta.dt").cast("timestamp").alias("event_ts"),
+        coalesce(col("data.meta.id"), concat(col("data.server_name"), lit("_"), col("data.id"))).alias("event_id"),
+        coalesce(timestamp_seconds(col("data.timestamp")), col("data.meta.dt").cast("timestamp")).alias("event_ts"),
         col("data.server_name").alias("server_name"),
         col("data.type").alias("event_type"),
         col("data.namespace").alias("namespace"),
         col("data.bot").alias("bot"),
-        col("data.title").alias("title"),
-        col("data.page_id").alias("page_id"),
+        trim(regexp_replace(regexp_replace(col("data.title"), "_", " "), r"\s+", " ")).alias("title"),
         col("data.comment").alias("comment"),
         col("data.revision.old").alias("rev_old"),
         col("data.revision.new").alias("rev_new"),
         (col("data.length.new") - col("data.length.old")).alias("byte_delta"),
     )
 
-    # Mark edits whose comment mentions translation
     parsed_df = parsed_df.withColumn(
         "is_translation",
         when(lower(col("comment")).contains("translat"), True).otherwise(False),
     )
 
-    # Step 3: Validate records and keep only English Wikipedia article edits
+    # Validate records and keep only English Wikipedia article edits
     checked_df = parsed_df.withColumn(
         "error",
         when(col("data").isNull() | col("server_name").isNull(), "invalid JSON")
-        .when(col("event_ts").isNull() | col("rev_new").isNull() | col("rev_old").isNull(), "missing timestamp or revision")
         .when(
             (col("server_name") != "en.wikipedia.org")
             | (col("event_type") != "edit")
             | (col("namespace") != 0),
             "not enwiki article edit",
         )
+        .when(col("event_ts").isNull() | col("rev_new").isNull() | col("rev_old").isNull(), "missing timestamp or revision")
         .otherwise(None),
     )
 
-    # Bad or non-English-article events go to the invalid Kafka topic (DLQ)
-    invalid_df = (
-        checked_df
-        .filter(col("error").isNotNull())
-        .select(to_json(struct(col("raw_value"), col("error"))).alias("value"))
-    )
+    invalid_df = checked_df.filter(col("error").isNotNull())
 
-    # Valid English Wikipedia edits: add 2-minute watermark and remove duplicates
     valid_df = (
         checked_df
         .filter(col("error").isNull())
         .withWatermark("event_ts", "2 minutes")
-        .dropDuplicates(["server_name", "rev_new"])
+        .dropDuplicates(["event_id"])
     )
 
-    # Query 1: Send rejected events to 'wikimedia-invalid'
+    # Query 1: Save rejected / non-article events (safe with auto_create_topics=false)
     invalid_query = (
         invalid_df.writeStream
-        .format("kafka")
-        .option("kafka.bootstrap.servers", KAFKA_SERVER)
-        .option("topic", INVALID_TOPIC)
+        .trigger(processingTime="10 seconds")
+        .foreachBatch(save_invalid)
         .option("checkpointLocation", "checkpoints/invalid")
         .start()
     )
 
-    # Query 2: Every 10 seconds, fetch up to 5 diffs from Wikipedia and score them
-    score_query = (
-        valid_df.writeStream
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(process_batch)
-        .option("checkpointLocation", "checkpoints/scored")
-        .start()
-    )
-
-    # Query 3: 5-minute tumbling windows comparing bot vs human (non-bot) edits
+    # Query 2: 5-minute tumbling windows by bot flag
     windows_df = (
         valid_df
         .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
@@ -348,8 +319,7 @@ def main():
         .start()
     )
 
-    # Query 4: Session windows per article title (2-minute inactivity gap)
-    # Helps catch bursts of repeat edits or a human editing right after a bot
+    # Query 3: 2-minute session windows per normalized article title (append mode)
     sessions_df = (
         valid_df
         .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
@@ -369,7 +339,7 @@ def main():
         .start()
     )
 
-    # Query 5: 10-minute sliding window updated every 2 minutes (moving trend by bot flag)
+    # Query 4: 10-minute sliding windows (updated every 2 minutes) by bot flag
     sliding_df = (
         valid_df
         .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
@@ -389,13 +359,62 @@ def main():
         .start()
     )
 
-    print("Spark streaming started. Waiting for English Wikipedia edits...")
+    # ------------------------------------------------------------
+    # Part B: Read pre-fetched diffs from Marta's revisions topic
+    # (no second MediaWiki API call needed in Spark!)
+    # ------------------------------------------------------------
+    rev_kafka_df = (
+        spark.readStream
+        .format("kafka")
+        .option("kafka.bootstrap.servers", KAFKA_SERVER)
+        .option("subscribe", REVISIONS_TOPIC)
+        .option("startingOffsets", STARTING_OFFSETS)
+        .load()
+    )
+
+    revisions_df = (
+        rev_kafka_df
+        .select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
+        .select(
+            col("r.source").alias("source"),
+            col("r.event_id").alias("event_id"),
+            col("r.server_name").alias("server_name"),
+            col("r.title").alias("title"),
+            timestamp_seconds(col("r.timestamp")).alias("event_ts"),
+            col("r.bot").alias("bot"),
+            col("r.old_revision").alias("old_revision"),
+            col("r.new_revision").alias("new_revision"),
+            col("r.status").alias("status"),
+            col("r.error").alias("error"),
+            col("r.removed_words").alias("removed_words"),
+            col("r.added_words").alias("added_words"),
+            col("r.size_band").alias("size_band"),
+            col("r.before").alias("before"),
+            col("r.after").alias("after"),
+        )
+        .filter(col("event_id").isNotNull() & col("new_revision").isNotNull())
+        .withWatermark("event_ts", "2 minutes")
+        .dropDuplicates(["event_id", "new_revision"])
+    )
+
+    # Query 5: Score usable prose diffs and record retrieval health metrics
+    score_query = (
+        revisions_df.writeStream
+        .trigger(processingTime="10 seconds")
+        .foreachBatch(score_revisions)
+        .option("checkpointLocation", "checkpoints/scored")
+        .start()
+    )
+
+    print(f"Spark streaming started on {KAFKA_SERVER}")
+    print(f"  raw topic       : {RAW_TOPIC} (startingOffsets={STARTING_OFFSETS})")
+    print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
     try:
         spark.streams.awaitAnyTermination()
     except KeyboardInterrupt:
         print("\nStopping Spark...")
     finally:
-        for q in (invalid_query, score_query, window_query, session_query, sliding_query):
+        for q in (invalid_query, window_query, session_query, sliding_query, score_query):
             if q.isActive:
                 q.stop()
         spark.stop()
