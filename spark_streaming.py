@@ -5,7 +5,7 @@ import re
 import time
 import urllib.request
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, from_json, lower, struct, to_json, when, window
+from pyspark.sql.functions import avg, col, count, from_json, lower, session_window, struct, to_json, when, window
 from spark_schema import EVENT_SCHEMA
 
 KAFKA_SERVER = "localhost:9092"
@@ -188,6 +188,33 @@ def save_windows(batch_df, batch_id):
         json.dump(records, f, indent=2)
 
 
+def save_sessions(batch_df, batch_id):
+    if batch_df.isEmpty():
+        return
+
+    # Only show articles edited at least twice inside the same 2-minute session
+    bursts_df = batch_df.filter(col("edit_count") >= 2)
+    if bursts_df.isEmpty():
+        return
+
+    print(f"\n--- Repeat-edit sessions (batch {batch_id}) ---")
+    bursts_df.show(truncate=False)
+
+    os.makedirs(WINDOW_DIR, exist_ok=True)
+
+    records = []
+    for line in bursts_df.toJSON().collect():
+        records.append(json.loads(line))
+
+    batch_path = os.path.join(WINDOW_DIR, f"session_batch_{batch_id}.json")
+    with open(batch_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+
+    latest_path = os.path.join(WINDOW_DIR, "latest_sessions.json")
+    with open(latest_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+
+
 def main():
     spark = (
         SparkSession.builder
@@ -304,13 +331,34 @@ def main():
         .start()
     )
 
+    # Query 4: Session windows per article title (2-minute inactivity gap)
+    # Helps catch bursts of repeat edits or a human editing right after a bot
+    sessions_df = (
+        valid_df
+        .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
+        .agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+        )
+    )
+
+    session_query = (
+        sessions_df.writeStream
+        .outputMode("update")
+        .trigger(processingTime="10 seconds")
+        .foreachBatch(save_sessions)
+        .option("checkpointLocation", "checkpoints/sessions")
+        .start()
+    )
+
     print("Spark streaming started. Waiting for English Wikipedia edits...")
     try:
         spark.streams.awaitAnyTermination()
     except KeyboardInterrupt:
         print("\nStopping Spark...")
     finally:
-        for q in (invalid_query, score_query, window_query):
+        for q in (invalid_query, score_query, window_query, session_query):
             if q.isActive:
                 q.stop()
         spark.stop()
