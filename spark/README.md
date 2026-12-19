@@ -18,7 +18,7 @@ In `spark_streaming.py`, Spark reads directly from Marta's Kafka topics (`kafka/
 
 ## Files on this branch
 
-- `docker-compose.yml` - starts ZooKeeper, Kafka (`localhost:9092`), and Spark (`8080` UI / `7077` master), same setup as the class labs.
+- `../docker-compose.yml` - single shared Compose file at the repo root for Kafka (`127.0.0.1:19092` / `kafka:29092`), topics, workers, and Spark (`8080` UI / `7077` master).
 - `spark_schema.py` - schema (`EVENT_SCHEMA`) for the Wikimedia JSON messages.
 - `spark_streaming.py` - main Spark streaming job.
 - `test_late_events.py` - small script to test invalid JSON (DLQ), duplicates, session bursts, and late events (inside vs outside the 2-min watermark).
@@ -36,29 +36,25 @@ When `spark_streaming.py` runs, it writes:
 
 ## How to run it
 
-Start Marta's Kafka pipeline (see `kafka/README.md`):
+From the repository root, start Kafka + the live Wikimedia workers + Spark using the shared `docker-compose.yml`:
 ```bash
-cd kafka
 docker compose --profile live up --build -d
-cd ..
 ```
 
 Run Spark against the live Kafka topics (`127.0.0.1:19092`):
 ```bash
 rm -rf checkpoints output
-python3 spark_streaming.py
+python3 spark/spark_streaming.py
 ```
 
-Or test offline against Marta's built-in replay fixture:
+Or test offline against the built-in replay fixture:
 ```bash
-cd kafka
-docker compose up -d --wait kafka
+docker compose up -d --wait kafka spark
 docker compose run --rm --no-deps topics
 docker compose run --rm --no-deps --build producer replay
-cd ..
 
 rm -rf checkpoints output
-RAW_TOPIC=wiki.replay.raw.v1 REVISIONS_TOPIC=wiki.replay.revisions.v1 STARTING_OFFSETS=earliest python3 spark_streaming.py
+RAW_TOPIC=wiki.replay.raw.v1 REVISIONS_TOPIC=wiki.replay.revisions.v1 STARTING_OFFSETS=earliest python3 spark/spark_streaming.py
 ```
 
 Check rejected/skipped events saved by Spark in `output/invalid_events/`.

@@ -1,4 +1,4 @@
-name: edit-between-kafka
+name: edit-between
 
 services:
   kafka:
@@ -42,7 +42,7 @@ services:
   producer:
     image: edit-between-kafka-client:local
     build:
-      context: ..
+      context: .
       dockerfile: kafka/Dockerfile
     profiles: [live]
     depends_on:
@@ -59,7 +59,7 @@ services:
   revisions:
     image: edit-between-kafka-client:local
     build:
-      context: ..
+      context: .
       dockerfile: kafka/Dockerfile
     profiles: [live]
     depends_on:
@@ -70,6 +70,18 @@ services:
       WIKIMEDIA_CONTACT: ${WIKIMEDIA_CONTACT:-https://github.com/MartaTeo/Project_Live_API_Wikipedia}
     command: ["enrich"]
     restart: on-failure
+
+  spark:
+    image: apache/spark:3.5.3
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8080:8080" # Spark UI
+      - "7077:7077" # Spark master
+    volumes:
+      - ./:/app
 
 volumes:
   broker-data:

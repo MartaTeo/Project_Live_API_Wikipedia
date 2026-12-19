@@ -14,10 +14,9 @@ Wikimedia recentchange
 
 ## Start the live pipeline
 
-From the repository root:
+From the repository root (using the shared `docker-compose.yml`):
 
 ```bash
-cd kafka
 docker compose --profile live up --build -d
 docker compose --profile live ps
 docker compose --profile live logs -f producer revisions
@@ -40,8 +39,9 @@ docker compose --profile live down
 
 ## Replay without Wikimedia
 
+From the repository root:
+
 ```bash
-cd kafka
 docker compose up -d --wait kafka
 docker compose run --rm --no-deps topics
 docker compose run --rm --no-deps --build producer replay
@@ -58,7 +58,7 @@ The late protection log is deliberately sent after the bot edit although its eve
 | Setting | Value |
 |---|---|
 | Spark running on the host | `127.0.0.1:19092` |
-| Spark container on the `edit-between-kafka_default` Docker network | `kafka:29092` |
+| Spark container on the `edit-between_default` Docker network | `kafka:29092` |
 | Live raw events | `wiki.recentchange.raw.v1` |
 | Live sampled revision comparisons | `wiki.recentchange.revisions.v1` |
 | Offline replay topics | `wiki.replay.raw.v1` and `wiki.replay.revisions.v1` |
