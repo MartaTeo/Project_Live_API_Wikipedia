@@ -191,27 +191,50 @@ def parse_revisions(rev_raw_df):
     return revisions_df
 
 
+def format_utc(dt):
+    if dt is None:
+        return None
+    return datetime.fromtimestamp(dt.timestamp(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_json_atomic(path, data):
+    # Write to a .tmp file first, then swap into place so Streamlit never reads a half-written file
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, path)
+
+
+def write_jsonl_atomic(path, items):
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        for item in items:
+            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    os.replace(tmp_path, path)
+
+
 def save_invalid(batch_df, batch_id):
-    if batch_df.isEmpty():
+    rows = batch_df.select("raw_value", "error").collect()
+    if len(rows) == 0:
         return
 
     os.makedirs(INVALID_DIR, exist_ok=True)
-    rows = batch_df.select("raw_value", "error").collect()
+    items = []
+    for row in rows:
+        items.append({
+            "raw_value": row["raw_value"],
+            "error": row["error"],
+        })
 
     out_path = os.path.join(INVALID_DIR, f"invalid_batch_{batch_id}.jsonl")
-    with open(out_path, "w", encoding="utf-8") as f:
-        for row in rows:
-            item = {
-                "raw_value": row["raw_value"],
-                "error": row["error"],
-            }
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
+    write_jsonl_atomic(out_path, items)
 
-    print(f"Invalid/skipped events (batch {batch_id}): saved {len(rows)} rows -> {out_path}")
+    print(f"Invalid/skipped events (batch {batch_id}): saved {len(items)} rows -> {out_path}")
 
 
 def score_revisions(batch_df, batch_id):
-    if batch_df.isEmpty():
+    rows = batch_df.collect()
+    if len(rows) == 0:
         return
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -219,11 +242,9 @@ def score_revisions(batch_df, batch_id):
     if metrics_folder:
         os.makedirs(metrics_folder, exist_ok=True)
 
-    rows = batch_df.collect()
-
     attempted = len(rows)
     fetched = 0
-    results = []
+    batch_scores_by_key = {}
 
     # Separate retrieval and scoring counters by bot flag (matches README sections 04 and 05)
     bot_attempted = 0
@@ -237,6 +258,8 @@ def score_revisions(batch_df, batch_id):
     human_high_score = 0
 
     unknown_bot_attempted = 0
+    unknown_bot_fetched = 0
+    unknown_bot_usable = 0
 
     for row in rows:
         is_bot = row["bot"]
@@ -254,6 +277,8 @@ def score_revisions(batch_df, batch_id):
                 bot_fetched += 1
             elif is_bot is False:
                 human_fetched += 1
+            else:
+                unknown_bot_fetched += 1
         else:
             continue
 
@@ -261,23 +286,29 @@ def score_revisions(batch_df, batch_id):
         if row["size_band"] is None:
             continue
 
+        # Idempotent key: wiki + revision ID + model version (from README section 04)
+        score_key = f"{row['server_name']}:{row['new_revision']}:{model_version}"
+
         after_txt = row["after"] or ""
         before_txt = row["before"] or ""
         score = predict_ai_score(after_txt)
         is_high = score >= 0.5
 
-        if is_bot is True:
-            bot_usable += 1
-            if is_high:
-                bot_high_score += 1
-        elif is_bot is False:
-            human_usable += 1
-            if is_high:
-                human_high_score += 1
+        if score_key not in batch_scores_by_key:
+            if is_bot is True:
+                bot_usable += 1
+                if is_high:
+                    bot_high_score += 1
+            elif is_bot is False:
+                human_usable += 1
+                if is_high:
+                    human_high_score += 1
+            else:
+                unknown_bot_usable += 1
 
         # Only compute real wall-clock delay for live events (replay uses old fixture timestamps)
         if row["event_ts"] is not None:
-            event_time_str = row["event_ts"].isoformat()
+            event_time_str = format_utc(row["event_ts"])
             if row["source"] == "live":
                 delay_sec = round(time.time() - row["event_ts"].timestamp(), 2)
             else:
@@ -285,9 +316,6 @@ def score_revisions(batch_df, batch_id):
         else:
             event_time_str = None
             delay_sec = None
-
-        # Idempotent key: wiki + revision ID + model version (from README section 04)
-        score_key = f"{row['server_name']}:{row['new_revision']}:{model_version}"
 
         record = {
             "score_key": score_key,
@@ -309,8 +337,9 @@ def score_revisions(batch_df, batch_id):
             "end_to_end_delay": delay_sec,
             "model_version": model_version,
         }
-        results.append(record)
+        batch_scores_by_key[score_key] = record
 
+    results = list(batch_scores_by_key.values())
     usable = len(results)
 
     if attempted > 0:
@@ -343,7 +372,7 @@ def score_revisions(batch_df, batch_id):
     else:
         human_high_score_share = None
 
-    # Save batch health stats (overall + broken down by bot flag)
+    # Upsert batch health stats by batch_id so a crash/retry never duplicates metrics
     batch_summary = {
         "batch_id": batch_id,
         "attempted": attempted,
@@ -362,36 +391,65 @@ def score_revisions(batch_df, batch_id):
         "human_diff_success": human_diff_success,
         "human_high_score_share": human_high_score_share,
         "unknown_bot_attempted": unknown_bot_attempted,
+        "unknown_bot_fetched": unknown_bot_fetched,
+        "unknown_bot_usable": unknown_bot_usable,
     }
-    with open(METRICS_FILE, "a", encoding="utf-8") as mf:
-        mf.write(json.dumps(batch_summary) + "\n")
 
-    # Save scored edits for this batch
+    metrics_by_id = {}
+    if os.path.exists(METRICS_FILE):
+        with open(METRICS_FILE, "r", encoding="utf-8") as mf:
+            for line in mf:
+                line = line.strip()
+                if not line:
+                    continue
+                old_item = json.loads(line)
+                metrics_by_id[old_item["batch_id"]] = old_item
+
+    metrics_by_id[batch_id] = batch_summary
+    all_metrics = []
+    for key in sorted(metrics_by_id.keys()):
+        all_metrics.append(metrics_by_id[key])
+    write_jsonl_atomic(METRICS_FILE, all_metrics)
+
+    # Save scored edits:
+    # 1. Per-batch snapshot (batch_<id>.jsonl)
+    # 2. Deduplicated master file (scores.jsonl) upserted by score_key so replay/restart never inflates counts
+    new_scores = 0
+    duplicate_scores = 0
+    total_stored = 0
     if len(results) > 0:
         out_file = os.path.join(OUTPUT_DIR, f"batch_{batch_id}.jsonl")
-        with open(out_file, "w", encoding="utf-8") as f:
-            for item in results:
-                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        write_jsonl_atomic(out_file, results)
+
+        scores_file = os.path.join(OUTPUT_DIR, "scores.jsonl")
+        scores_by_key = {}
+        if os.path.exists(scores_file):
+            with open(scores_file, "r", encoding="utf-8") as sf:
+                for line in sf:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    old_score = json.loads(line)
+                    scores_by_key[old_score["score_key"]] = old_score
+
+        for item in results:
+            if item["score_key"] in scores_by_key:
+                duplicate_scores += 1
+            else:
+                new_scores += 1
+            scores_by_key[item["score_key"]] = item
+
+        all_scores = list(scores_by_key.values())
+        all_scores.sort(key=lambda r: (r["event_ts"] or "", r["score_key"]))
+        write_jsonl_atomic(scores_file, all_scores)
+        total_stored = len(all_scores)
 
     print(
         f"Revisions batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
         f"| diff_success={diff_success}, prose_yield={prose_yield} "
-        f"| bot={bot_fetched}/{bot_attempted}, human={human_fetched}/{human_attempted}"
+        f"| bot={bot_fetched}/{bot_attempted}, human={human_fetched}/{human_attempted} "
+        f"| stored={total_stored} (new={new_scores}, updated_dup={duplicate_scores})"
     )
-
-
-def format_utc(dt):
-    if dt is None:
-        return None
-    return datetime.fromtimestamp(dt.timestamp(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def write_json_atomic(path, data):
-    # Write to a .tmp file first, then swap into place so Streamlit never reads a half-written file
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp_path, path)
 
 
 def save_windows(batch_df, batch_id):
