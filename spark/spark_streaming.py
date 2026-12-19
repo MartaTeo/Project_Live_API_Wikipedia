@@ -3,6 +3,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 import pyspark
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import (
@@ -14,6 +15,7 @@ from pyspark.sql.functions import (
     from_json,
     lit,
     lower,
+    max as spark_max,
     regexp_replace,
     session_window,
     timestamp_seconds,
@@ -39,6 +41,7 @@ CHECKPOINT_DIR = os.getenv("CHECKPOINT_DIR", "checkpoints")
 OUTPUT_BASE = os.getenv("OUTPUT_BASE", "output")
 
 MODEL_PATH = "model/ai_detector.joblib"
+WATERMARK_MINUTES = 2
 OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
 INVALID_DIR = os.path.join(OUTPUT_BASE, "invalid_events")
 WINDOW_DIR = os.path.join(OUTPUT_BASE, "window_metrics")
@@ -377,67 +380,226 @@ def score_revisions(batch_df, batch_id):
     )
 
 
+def format_utc(dt):
+    if dt is None:
+        return None
+    return datetime.fromtimestamp(dt.timestamp(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_json_atomic(path, data):
+    # Write to a .tmp file first, then swap into place so Streamlit never reads a half-written file
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_path, path)
+
+
 def save_windows(batch_df, batch_id):
-    if batch_df.isEmpty():
+    rows = batch_df.collect()
+    if len(rows) == 0:
         return
 
-    print(f"\n--- 5-minute window summary (batch {batch_id}) ---")
-    batch_df.show(truncate=False)
-
     os.makedirs(WINDOW_DIR, exist_ok=True)
-    records = []
-    for line in batch_df.toJSON().collect():
-        records.append(json.loads(line))
+
+    # Convert Spark rows into plain dicts so null fields (like bot=None or avg_byte_delta=None) are kept
+    batch_records = []
+    for row in rows:
+        row_dict = row.asDict()
+        avg_delta = row["avg_byte_delta"]
+        if avg_delta is not None:
+            avg_delta = round(float(avg_delta), 2)
+
+        record = {
+            "window": {
+                "start": format_utc(row["window"]["start"]),
+                "end": format_utc(row["window"]["end"]),
+            },
+            "bot": row["bot"],
+            "edit_count": int(row["edit_count"]),
+            "translation_edits": int(row["translation_edits"]),
+            "avg_byte_delta": avg_delta,
+            "last_event_ts": format_utc(row_dict.get("last_event_ts")),
+            "status": "provisional",
+        }
+        batch_records.append(record)
+
+    # Load previous windows so update-mode batches merge cleanly instead of wiping earlier windows
+    latest_path = os.path.join(WINDOW_DIR, "latest_windows.json")
+    merged = {}
+    if os.path.exists(latest_path):
+        with open(latest_path, "r", encoding="utf-8") as f:
+            old_records = json.load(f)
+        for rec in old_records:
+            key = (rec["window"]["start"], rec["window"]["end"], rec["bot"])
+            merged[key] = rec
+
+    for rec in batch_records:
+        key = (rec["window"]["start"], rec["window"]["end"], rec["bot"])
+        merged[key] = rec
+
+    # Mark windows as "closed" once their end time is at or before (max_event_ts - 2 minutes)
+    newest_event_ts = None
+    for rec in merged.values():
+        ts = rec.get("last_event_ts")
+        if ts is not None and (newest_event_ts is None or ts > newest_event_ts):
+            newest_event_ts = ts
+
+    watermark_str = None
+    if newest_event_ts is not None:
+        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+        watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
+        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    all_records = list(merged.values())
+    for rec in all_records:
+        if watermark_str is not None and rec["window"]["end"] <= watermark_str:
+            rec["status"] = "closed"
+        else:
+            rec["status"] = "provisional"
+
+    all_records.sort(key=lambda r: (r["window"]["start"], r["window"]["end"], str(r["bot"])))
 
     batch_path = os.path.join(WINDOW_DIR, f"window_batch_{batch_id}.json")
-    with open(batch_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+    write_json_atomic(batch_path, batch_records)
+    write_json_atomic(latest_path, all_records)
 
-    latest_path = os.path.join(WINDOW_DIR, "latest_windows.json")
-    with open(latest_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+    print(f"\n--- 5-minute window summary (batch {batch_id}: {len(batch_records)} updated, {len(all_records)} total) ---")
+    for rec in batch_records:
+        print(
+            f"  [{rec['window']['start']} .. {rec['window']['end']}] "
+            f"bot={rec['bot']} edits={rec['edit_count']} "
+            f"translations={rec['translation_edits']} avg_delta={rec['avg_byte_delta']} ({rec['status']})"
+        )
 
 
 def save_sessions(batch_df, batch_id):
-    if batch_df.isEmpty():
+    rows = batch_df.collect()
+    if len(rows) == 0:
         return
 
     # Only keep pages edited at least twice inside the same 2-minute session
-    bursts_df = batch_df.filter(col("edit_count") >= 2)
-    if bursts_df.isEmpty():
+    batch_records = []
+    for row in rows:
+        if row["edit_count"] < 2:
+            continue
+
+        record = {
+            "session_window": {
+                "start": format_utc(row["session_window"]["start"]),
+                "end": format_utc(row["session_window"]["end"]),
+            },
+            "title": row["title"],
+            "edit_count": int(row["edit_count"]),
+            "bot_edits": int(row["bot_edits"]),
+            "human_edits": int(row["human_edits"]),
+            "unknown_bot_edits": int(row["unknown_bot_edits"]),
+            "status": "closed",
+        }
+        batch_records.append(record)
+
+    if len(batch_records) == 0:
         return
 
-    print(f"\n--- Repeat-edit sessions (batch {batch_id}) ---")
-    bursts_df.show(truncate=False)
-
     os.makedirs(WINDOW_DIR, exist_ok=True)
-    records = []
-    for line in bursts_df.toJSON().collect():
-        records.append(json.loads(line))
+
+    # Merge closed bursts so append-mode batches keep earlier bursts instead of erasing them
+    latest_path = os.path.join(WINDOW_DIR, "latest_sessions.json")
+    merged = {}
+    if os.path.exists(latest_path):
+        with open(latest_path, "r", encoding="utf-8") as f:
+            old_records = json.load(f)
+        for rec in old_records:
+            key = (rec["session_window"]["start"], rec["session_window"]["end"], rec["title"])
+            merged[key] = rec
+
+    for rec in batch_records:
+        key = (rec["session_window"]["start"], rec["session_window"]["end"], rec["title"])
+        merged[key] = rec
+
+    all_records = list(merged.values())
+    all_records.sort(key=lambda r: (r["session_window"]["start"], r["session_window"]["end"], r["title"]))
 
     batch_path = os.path.join(WINDOW_DIR, f"session_batch_{batch_id}.json")
-    with open(batch_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+    write_json_atomic(batch_path, batch_records)
+    write_json_atomic(latest_path, all_records)
 
-    latest_path = os.path.join(WINDOW_DIR, "latest_sessions.json")
-    with open(latest_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+    print(f"\n--- Repeat-edit sessions (batch {batch_id}: {len(batch_records)} closed, {len(all_records)} total) ---")
+    for rec in batch_records:
+        print(
+            f"  [{rec['session_window']['start']} .. {rec['session_window']['end']}] "
+            f"title={rec['title']!r} edits={rec['edit_count']} "
+            f"(bot={rec['bot_edits']}, human={rec['human_edits']}, unknown={rec['unknown_bot_edits']})"
+        )
 
 
 def save_sliding(batch_df, batch_id):
-    if batch_df.isEmpty():
+    rows = batch_df.collect()
+    if len(rows) == 0:
         return
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
-    records = []
-    for line in batch_df.toJSON().collect():
-        records.append(json.loads(line))
 
+    batch_records = []
+    for row in rows:
+        row_dict = row.asDict()
+        avg_delta = row["avg_byte_delta"]
+        if avg_delta is not None:
+            avg_delta = round(float(avg_delta), 2)
+
+        record = {
+            "window": {
+                "start": format_utc(row["window"]["start"]),
+                "end": format_utc(row["window"]["end"]),
+            },
+            "bot": row["bot"],
+            "edit_count": int(row["edit_count"]),
+            "translation_edits": int(row["translation_edits"]),
+            "avg_byte_delta": avg_delta,
+            "last_event_ts": format_utc(row_dict.get("last_event_ts")),
+            "status": "provisional",
+        }
+        batch_records.append(record)
+
+    # Merge into latest_sliding.json so update-mode batches never erase earlier sliding windows
     latest_path = os.path.join(WINDOW_DIR, "latest_sliding.json")
-    with open(latest_path, "w", encoding="utf-8") as f:
-        json.dump(records, f, indent=2)
+    merged = {}
+    if os.path.exists(latest_path):
+        with open(latest_path, "r", encoding="utf-8") as f:
+            old_records = json.load(f)
+        for rec in old_records:
+            key = (rec["window"]["start"], rec["window"]["end"], rec["bot"])
+            merged[key] = rec
 
-    print(f"Sliding windows (batch {batch_id}): saved {len(records)} rows -> {latest_path}")
+    for rec in batch_records:
+        key = (rec["window"]["start"], rec["window"]["end"], rec["bot"])
+        merged[key] = rec
+
+    newest_event_ts = None
+    for rec in merged.values():
+        ts = rec.get("last_event_ts")
+        if ts is not None and (newest_event_ts is None or ts > newest_event_ts):
+            newest_event_ts = ts
+
+    watermark_str = None
+    if newest_event_ts is not None:
+        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+        watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
+        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    all_records = list(merged.values())
+    for rec in all_records:
+        if watermark_str is not None and rec["window"]["end"] <= watermark_str:
+            rec["status"] = "closed"
+        else:
+            rec["status"] = "provisional"
+
+    all_records.sort(key=lambda r: (r["window"]["start"], r["window"]["end"], str(r["bot"])))
+
+    batch_path = os.path.join(WINDOW_DIR, f"sliding_batch_{batch_id}.json")
+    write_json_atomic(batch_path, batch_records)
+    write_json_atomic(latest_path, all_records)
+
+    print(f"Sliding windows (batch {batch_id}): {len(batch_records)} updated, {len(all_records)} total -> {latest_path}")
 
 
 def main():
@@ -493,6 +655,7 @@ def main():
             count("*").alias("edit_count"),
             count(when(col("is_translation") == True, 1)).alias("translation_edits"),
             avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
         )
     )
 
@@ -534,6 +697,7 @@ def main():
             count("*").alias("edit_count"),
             count(when(col("is_translation") == True, 1)).alias("translation_edits"),
             avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
         )
     )
 

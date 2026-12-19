@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, session_window, when, window
+from pyspark.sql.functions import avg, col, count, max as spark_max, session_window, when, window
 
 # Let Python find spark_streaming.py inside spark/
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -543,6 +543,207 @@ def main():
             print("FAIL: live delay or high_score_share mismatch")
             print("metrics:", live_metrics)
             print("scored:", live_record)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 9: Multi-batch window merge, null keys, provisional vs closed
+        # ------------------------------------------------------------
+        print("\n=== Test 9: Multi-batch window sinks (merge, nulls, provisional vs closed) ===")
+
+        # Batch 0 (14:00-14:05 UTC): human edit, bot edit, and unknown-bot edit with null length
+        b0_human = json.dumps({
+            "meta": {"id": "mb-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 1,
+            "timestamp": 1767276120,  # 14:02:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Alpha",
+            "comment": "",
+            "revision": {"old": 10, "new": 11},
+            "length": {"old": 100, "new": 150},
+        })
+        b0_bot = json.dumps({
+            "meta": {"id": "mb-2", "dt": "2026-01-01T14:03:00+00:00"},
+            "id": 2,
+            "timestamp": 1767276180,  # 14:03:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": True,
+            "title": "Page Alpha",
+            "comment": "",
+            "revision": {"old": 11, "new": 12},
+            "length": {"old": 150, "new": 120},
+        })
+        b0_null_bot = json.dumps({
+            "meta": {"id": "mb-3", "dt": "2026-01-01T14:03:30+00:00"},
+            "id": 3,
+            "timestamp": 1767276210,  # 14:03:30 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": None,
+            "title": "Single Page",
+            "comment": "",
+            "revision": {"old": 20, "new": 21},
+        })
+
+        # Batch 1 (14:05-14:10 UTC): ONLY human edits at 14:08:00 and 14:08:30 UTC
+        # Watermark moves to 14:08:30 - 2 min = 14:06:30 UTC, which closes [14:00, 14:05)
+        b1_human_1 = json.dumps({
+            "meta": {"id": "mb-4", "dt": "2026-01-01T14:08:00+00:00"},
+            "id": 4,
+            "timestamp": 1767276480,  # 14:08:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Beta",
+            "comment": "",
+            "revision": {"old": 30, "new": 31},
+            "length": {"old": 200, "new": 240},
+        })
+        b1_human_2 = json.dumps({
+            "meta": {"id": "mb-5", "dt": "2026-01-01T14:08:30+00:00"},
+            "id": 5,
+            "timestamp": 1767276510,  # 14:08:30 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Beta",
+            "comment": "",
+            "revision": {"old": 31, "new": 32},
+            "length": {"old": 240, "new": 260},
+        })
+
+        b0_events = spark_streaming.parse_raw_events(
+            spark.createDataFrame([(b0_human,), (b0_bot,), (b0_null_bot,)], ["raw_value"])
+        )
+        b1_events = spark_streaming.parse_raw_events(
+            spark.createDataFrame([(b1_human_1,), (b1_human_2,)], ["raw_value"])
+        )
+
+        b0_tumbling = b0_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+        b1_tumbling = b1_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+
+        b0_sliding = b0_events.filter(col("bot") == True).groupBy(
+            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
+        ).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+        b1_sliding = b1_events.groupBy(
+            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
+        ).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+
+        b0_sessions = b0_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+        )
+        b1_sessions = b1_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+        )
+
+        old_window_dir = spark_streaming.WINDOW_DIR
+        test_window_dir = os.path.join(current_dir, "_tmp_test_windows")
+        if os.path.exists(test_window_dir):
+            shutil.rmtree(test_window_dir)
+
+        try:
+            spark_streaming.WINDOW_DIR = test_window_dir
+
+            # Run batch 0 then batch 1 for all 3 sinks
+            spark_streaming.save_windows(b0_tumbling, batch_id=0)
+            spark_streaming.save_windows(b1_tumbling, batch_id=1)
+
+            spark_streaming.save_sliding(b0_sliding, batch_id=0)
+            spark_streaming.save_sliding(b1_sliding, batch_id=1)
+
+            spark_streaming.save_sessions(b0_sessions, batch_id=0)
+            spark_streaming.save_sessions(b1_sessions, batch_id=1)
+
+            with open(os.path.join(test_window_dir, "latest_windows.json"), "r", encoding="utf-8") as f:
+                win_data = json.load(f)
+            with open(os.path.join(test_window_dir, "latest_sliding.json"), "r", encoding="utf-8") as f:
+                slide_data = json.load(f)
+            with open(os.path.join(test_window_dir, "latest_sessions.json"), "r", encoding="utf-8") as f:
+                sess_data = json.load(f)
+
+            leftover_tmp = []
+            for name in os.listdir(test_window_dir):
+                if name.endswith(".tmp"):
+                    leftover_tmp.append(name)
+        finally:
+            spark_streaming.WINDOW_DIR = old_window_dir
+            if os.path.exists(test_window_dir):
+                shutil.rmtree(test_window_dir)
+
+        # Check tumbling windows: 4 rows kept (3 closed from 14:00-14:05 + 1 provisional from 14:05-14:10)
+        null_bot_row_ok = False
+        closed_count = 0
+        provisional_count = 0
+        for rec in win_data:
+            if rec["status"] == "closed":
+                closed_count += 1
+            elif rec["status"] == "provisional":
+                provisional_count += 1
+            if (
+                "bot" in rec
+                and rec["bot"] is None
+                and "avg_byte_delta" in rec
+                and rec["avg_byte_delta"] is None
+                and rec["window"]["start"] == "2026-01-01T14:00:00Z"
+            ):
+                null_bot_row_ok = True
+
+        session_titles = []
+        for rec in sess_data:
+            session_titles.append(rec["title"])
+
+        if (
+            len(win_data) == 4
+            and closed_count == 3
+            and provisional_count == 1
+            and null_bot_row_ok
+            and len(slide_data) == 10
+            and len(sess_data) == 2
+            and "Page Alpha" in session_titles
+            and "Page Beta" in session_titles
+            and len(leftover_tmp) == 0
+        ):
+            print("PASS: multi-batch windows merged cleanly, preserved null keys, tagged closed/provisional, and wrote atomically")
+            passed += 1
+        else:
+            print("FAIL: multi-batch window sink check failed")
+            print("win_data:", win_data)
+            print("slide_count:", len(slide_data))
+            print("sess_data:", sess_data)
+            print("leftover_tmp:", leftover_tmp)
             failed += 1
 
         # ------------------------------------------------------------
