@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, session_window, when, window
+from pyspark.sql.functions import avg, col, count, max as spark_max, session_window, when, window
 
 # Let Python find spark_streaming.py inside spark/
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -438,23 +438,29 @@ def main():
         rev_df = spark_streaming.parse_revisions(rev_raw_df)
 
         # Save outputs into a small temporary test folder, then remove it after checking
+        old_output_dir = spark_streaming.OUTPUT_DIR
+        old_metrics_file = spark_streaming.METRICS_FILE
         test_output_dir = os.path.join(current_dir, "_tmp_test_output")
         if os.path.exists(test_output_dir):
             shutil.rmtree(test_output_dir)
         os.makedirs(test_output_dir, exist_ok=True)
 
-        spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
-        spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
-        spark_streaming.score_revisions(rev_df, batch_id=0)
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
+            spark_streaming.score_revisions(rev_df, batch_id=0)
 
-        with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
-            metrics = json.loads(f.readline())
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                metrics = json.loads(f.readline())
 
-        scored_file = os.path.join(spark_streaming.OUTPUT_DIR, "batch_0.jsonl")
-        with open(scored_file, "r", encoding="utf-8") as f:
-            scored_record = json.loads(f.readline())
-
-        shutil.rmtree(test_output_dir)
+            scored_file = os.path.join(spark_streaming.OUTPUT_DIR, "batch_0.jsonl")
+            with open(scored_file, "r", encoding="utf-8") as f:
+                scored_record = json.loads(f.readline())
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            if os.path.exists(test_output_dir):
+                shutil.rmtree(test_output_dir)
 
         expected_score_key = f"en.wikipedia.org:7002:{spark_streaming.model_version}"
         if (
@@ -516,18 +522,22 @@ def main():
             shutil.rmtree(test_output_dir)
         os.makedirs(test_output_dir, exist_ok=True)
 
-        spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
-        spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
-        spark_streaming.score_revisions(live_rev_df, batch_id=1)
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
+            spark_streaming.score_revisions(live_rev_df, batch_id=1)
 
-        with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
-            live_metrics = json.loads(f.readline())
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                live_metrics = json.loads(f.readline())
 
-        live_scored_file = os.path.join(spark_streaming.OUTPUT_DIR, "batch_1.jsonl")
-        with open(live_scored_file, "r", encoding="utf-8") as f:
-            live_record = json.loads(f.readline())
-
-        shutil.rmtree(test_output_dir)
+            live_scored_file = os.path.join(spark_streaming.OUTPUT_DIR, "batch_1.jsonl")
+            with open(live_scored_file, "r", encoding="utf-8") as f:
+                live_record = json.loads(f.readline())
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            if os.path.exists(test_output_dir):
+                shutil.rmtree(test_output_dir)
 
         delay = live_record["end_to_end_delay"]
         if (
@@ -543,6 +553,320 @@ def main():
             print("FAIL: live delay or high_score_share mismatch")
             print("metrics:", live_metrics)
             print("scored:", live_record)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 9: Multi-batch window merge, null keys, provisional vs closed
+        # ------------------------------------------------------------
+        print("\n=== Test 9: Multi-batch window sinks (merge, nulls, provisional vs closed) ===")
+
+        # Batch 0 (14:00-14:05 UTC): human edit, bot edit, and unknown-bot edit with null length
+        b0_human = json.dumps({
+            "meta": {"id": "mb-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 1,
+            "timestamp": 1767276120,  # 14:02:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Alpha",
+            "comment": "",
+            "revision": {"old": 10, "new": 11},
+            "length": {"old": 100, "new": 150},
+        })
+        b0_bot = json.dumps({
+            "meta": {"id": "mb-2", "dt": "2026-01-01T14:03:00+00:00"},
+            "id": 2,
+            "timestamp": 1767276180,  # 14:03:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": True,
+            "title": "Page Alpha",
+            "comment": "",
+            "revision": {"old": 11, "new": 12},
+            "length": {"old": 150, "new": 120},
+        })
+        b0_null_bot = json.dumps({
+            "meta": {"id": "mb-3", "dt": "2026-01-01T14:03:30+00:00"},
+            "id": 3,
+            "timestamp": 1767276210,  # 14:03:30 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": None,
+            "title": "Single Page",
+            "comment": "",
+            "revision": {"old": 20, "new": 21},
+        })
+
+        # Batch 1 (14:05-14:10 UTC): ONLY human edits at 14:08:00 and 14:08:30 UTC
+        # Watermark moves to 14:08:30 - 2 min = 14:06:30 UTC, which closes [14:00, 14:05)
+        b1_human_1 = json.dumps({
+            "meta": {"id": "mb-4", "dt": "2026-01-01T14:08:00+00:00"},
+            "id": 4,
+            "timestamp": 1767276480,  # 14:08:00 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Beta",
+            "comment": "",
+            "revision": {"old": 30, "new": 31},
+            "length": {"old": 200, "new": 240},
+        })
+        b1_human_2 = json.dumps({
+            "meta": {"id": "mb-5", "dt": "2026-01-01T14:08:30+00:00"},
+            "id": 5,
+            "timestamp": 1767276510,  # 14:08:30 UTC
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Page Beta",
+            "comment": "",
+            "revision": {"old": 31, "new": 32},
+            "length": {"old": 240, "new": 260},
+        })
+
+        b0_events = spark_streaming.parse_raw_events(
+            spark.createDataFrame([(b0_human,), (b0_bot,), (b0_null_bot,)], ["raw_value"])
+        )
+        b1_events = spark_streaming.parse_raw_events(
+            spark.createDataFrame([(b1_human_1,), (b1_human_2,)], ["raw_value"])
+        )
+
+        b0_tumbling = b0_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+        b1_tumbling = b1_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+
+        b0_sliding = b0_events.filter(col("bot") == True).groupBy(
+            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
+        ).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+        b1_sliding = b1_events.groupBy(
+            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
+        ).agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+
+        b0_sessions = b0_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+        )
+        b1_sessions = b1_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+        )
+
+        old_window_dir = spark_streaming.WINDOW_DIR
+        test_window_dir = os.path.join(current_dir, "_tmp_test_windows")
+        if os.path.exists(test_window_dir):
+            shutil.rmtree(test_window_dir)
+
+        try:
+            spark_streaming.WINDOW_DIR = test_window_dir
+
+            # Run batch 0 then batch 1 for all 3 sinks
+            spark_streaming.save_windows(b0_tumbling, batch_id=0)
+            spark_streaming.save_windows(b1_tumbling, batch_id=1)
+
+            spark_streaming.save_sliding(b0_sliding, batch_id=0)
+            spark_streaming.save_sliding(b1_sliding, batch_id=1)
+
+            spark_streaming.save_sessions(b0_sessions, batch_id=0)
+            spark_streaming.save_sessions(b1_sessions, batch_id=1)
+
+            with open(os.path.join(test_window_dir, "latest_windows.json"), "r", encoding="utf-8") as f:
+                win_data = json.load(f)
+            with open(os.path.join(test_window_dir, "latest_sliding.json"), "r", encoding="utf-8") as f:
+                slide_data = json.load(f)
+            with open(os.path.join(test_window_dir, "latest_sessions.json"), "r", encoding="utf-8") as f:
+                sess_data = json.load(f)
+
+            leftover_tmp = []
+            for name in os.listdir(test_window_dir):
+                if name.endswith(".tmp"):
+                    leftover_tmp.append(name)
+        finally:
+            spark_streaming.WINDOW_DIR = old_window_dir
+            if os.path.exists(test_window_dir):
+                shutil.rmtree(test_window_dir)
+
+        # Check tumbling windows: 4 rows kept (3 closed from 14:00-14:05 + 1 provisional from 14:05-14:10)
+        null_bot_row_ok = False
+        closed_count = 0
+        provisional_count = 0
+        for rec in win_data:
+            if rec["status"] == "closed":
+                closed_count += 1
+            elif rec["status"] == "provisional":
+                provisional_count += 1
+            if (
+                "bot" in rec
+                and rec["bot"] is None
+                and "avg_byte_delta" in rec
+                and rec["avg_byte_delta"] is None
+                and rec["window"]["start"] == "2026-01-01T14:00:00Z"
+            ):
+                null_bot_row_ok = True
+
+        session_titles = []
+        for rec in sess_data:
+            session_titles.append(rec["title"])
+
+        if (
+            len(win_data) == 4
+            and closed_count == 3
+            and provisional_count == 1
+            and null_bot_row_ok
+            and len(slide_data) == 10
+            and len(sess_data) == 2
+            and "Page Alpha" in session_titles
+            and "Page Beta" in session_titles
+            and len(leftover_tmp) == 0
+        ):
+            print("PASS: multi-batch windows merged cleanly, preserved null keys, tagged closed/provisional, and wrote atomically")
+            passed += 1
+        else:
+            print("FAIL: multi-batch window sink check failed")
+            print("win_data:", win_data)
+            print("slide_count:", len(slide_data))
+            print("sess_data:", sess_data)
+            print("leftover_tmp:", leftover_tmp)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 10: Retry & replay idempotency (score_key and batch_id)
+        # ------------------------------------------------------------
+        print("\n=== Test 10: Retry and replay idempotency ===")
+
+        rev_second = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "rev-4",
+            "server_name": "en.wikipedia.org",
+            "title": "Fixture_Lake",
+            "namespace": 0,
+            "timestamp": 1767276180,
+            "bot": True,
+            "old_revision": 7002,
+            "new_revision": 7003,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 13,
+            "added_words": 0,
+            "size_band": "8–24",
+            "before": "The lake lies below the village. Migrating birds gather near the shore.",
+            "after": "The lake lies below the village.",
+        })
+        rev_second_df = spark_streaming.parse_revisions(spark.createDataFrame([(rev_second,)], ["value"]))
+
+        idem_dir = os.path.join(current_dir, "_tmp_test_idem")
+        if os.path.exists(idem_dir):
+            shutil.rmtree(idem_dir)
+        os.makedirs(idem_dir, exist_ok=True)
+
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(idem_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(idem_dir, "batch_metrics.jsonl")
+
+            # 1. Run batch 0 twice (simulates a crash/retry before checkpoint commit)
+            spark_streaming.score_revisions(rev_df, batch_id=0)
+            spark_streaming.score_revisions(rev_df, batch_id=0)
+
+            metrics_after_retry = []
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        metrics_after_retry.append(json.loads(line))
+
+            scores_after_retry = []
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        scores_after_retry.append(json.loads(line))
+
+            # 2. Replay the exact same revision under a new batch_id=1 (should NOT inflate scores.jsonl)
+            spark_streaming.score_revisions(rev_df, batch_id=1)
+
+            scores_after_replay = []
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        scores_after_replay.append(json.loads(line))
+
+            # 3. Add a genuinely new revision (7003) under batch_id=2 (should grow scores.jsonl to 2)
+            spark_streaming.score_revisions(rev_second_df, batch_id=2)
+
+            final_metrics = []
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        final_metrics.append(json.loads(line))
+
+            final_scores = []
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        final_scores.append(json.loads(line))
+
+            leftover_tmp = []
+            for root_dir, _, files in os.walk(idem_dir):
+                for name in files:
+                    if name.endswith(".tmp"):
+                        leftover_tmp.append(name)
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            if os.path.exists(idem_dir):
+                shutil.rmtree(idem_dir)
+
+        final_keys = []
+        for s in final_scores:
+            final_keys.append(s["score_key"])
+
+        if (
+            len(metrics_after_retry) == 1
+            and len(scores_after_retry) == 1
+            and len(scores_after_replay) == 1
+            and len(final_metrics) == 3
+            and len(final_scores) == 2
+            and final_scores[0]["event_ts"] == "2026-01-01T14:02:00Z"
+            and final_scores[1]["event_ts"] == "2026-01-01T14:03:00Z"
+            and len(set(final_keys)) == 2
+            and len(leftover_tmp) == 0
+        ):
+            print("PASS: retries did not duplicate batch_metrics.jsonl and replays did not inflate scores.jsonl")
+            passed += 1
+        else:
+            print("FAIL: retry/replay idempotency check failed")
+            print("metrics_after_retry:", len(metrics_after_retry))
+            print("scores_after_retry:", len(scores_after_retry))
+            print("scores_after_replay:", len(scores_after_replay))
+            print("final_metrics:", len(final_metrics))
+            print("final_scores:", final_scores)
+            print("leftover_tmp:", leftover_tmp)
             failed += 1
 
         # ------------------------------------------------------------
