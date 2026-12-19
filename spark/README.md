@@ -15,7 +15,7 @@ In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and rea
    - **5-minute tumbling windows** (`update` mode) by `bot` flag: total edits, edits whose comment mentions `"translat"`, and average byte change.
    - **2-minute session windows** (`append` mode) per normalized article `title`: catches repeat-edit bursts (`edit_count >= 2`) and separates `bot_edits`, `human_edits`, and `unknown_bot_edits`.
    - **10-minute sliding windows** (2-minute slide, `update` mode) by `bot` flag for smoother moving edit trends.
-   - **5-minute event-time score windows** (`latest_score_windows.json`) grouped by `(window, bot, size_band)` reconciled directly from `scores.jsonl` (`prose_count`, `scored_count`, `deletion_only_count`, `high_score_share`, `avg_ai_score`, `avg_delay_sec`).
+   - **5-minute event-time score windows** (`latest_score_windows.json`) grouped by `(window, bot, size_band, model_version)` reconciled directly from `scores.jsonl` (`prose_count`, `scored_count`, `deletion_only_count`, `high_score_share`, `avg_ai_score`, `avg_delay_sec`).
    - All window JSON/JSONL files are merged across micro-batches, preserve `null` keys, use UTC `...Z` timestamps, write atomically via `.tmp` + `os.replace()`, and tag buckets as `"provisional"` vs `"closed"` using each stream's real watermark (`max_event_ts - 2 min` for raw edit windows, `max_event_ts - 15 min` for revision score windows).
 
 ## Files in `spark/`
@@ -23,7 +23,7 @@ In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and rea
 - `spark_schema.py` — explicit Spark schemas for both Kafka topics (`EVENT_SCHEMA` for raw events and `REVISION_SCHEMA` for pre-fetched revision diffs).
 - `spark_streaming.py` — main Spark Structured Streaming job (automatically selects the Kafka connector jar matching PySpark 3.5.x or 4.x).
 - `requirements.txt` — Python dependencies needed to run Spark and the test scripts on the host (`pyspark`, `kafka-python`).
-- `test_spark_pipeline.py` — offline unit test script (13 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, and pure deletions.
+- `test_spark_pipeline.py` — offline unit test script (14 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, `model_version` separation, and pure deletions.
 - `test_streaming_recovery.py` — real offline Structured Streaming test (2 tests, no Docker or Kafka needed) using `readStream` + `availableNow=True` to verify watermark late-event dropping, cross-batch deduplication, session-window closing, and checkpoint stop/restart recovery.
 - `test_kafka_integration.py` — integration test (4 checks) verifying the 4 Docker Kafka topics and reading/cleaning the replay fixture with Spark.
 - `test_late_events.py` — live Kafka test producer that sends malformed JSON, non-English edits, duplicates, a session burst `[T, T+2m30s)`, late events (1 min inside vs 5 min outside the 2-minute watermark), and `+5 min` / follow-up nudges to close the session window.
@@ -43,7 +43,7 @@ When `spark_streaming.py` runs, it writes under `OUTPUT_BASE` (default `output/`
 - `output/window_metrics/latest_windows.json` — merged 5-minute tumbling windows by `bot` flag (`provisional` vs `closed`).
 - `output/window_metrics/latest_sessions.json` — accumulated closed repeat-edit bursts (`edit_count >= 2`) from the 2-minute session windows.
 - `output/window_metrics/latest_sliding.json` — merged 10-minute sliding windows (2-minute slide, `provisional` vs `closed`).
-- `output/window_metrics/latest_score_windows.json` — 5-minute event-time score summaries grouped by `bot` and `size_band`.
+- `output/window_metrics/latest_score_windows.json` — 5-minute event-time score summaries grouped by `bot`, `size_band`, and `model_version`.
 
 ## How to run it
 
@@ -96,7 +96,7 @@ Press `Ctrl+C` to stop Spark cleanly.
 
 ## How to run the tests
 
-1. **Offline unit tests (13 checks, no Docker or Kafka required):**
+1. **Offline unit tests (14 checks, no Docker or Kafka required):**
 ```bash
 python3 spark/test_spark_pipeline.py
 ```

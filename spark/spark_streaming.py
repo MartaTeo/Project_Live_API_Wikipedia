@@ -318,7 +318,7 @@ def save_invalid(batch_df, batch_id):
 
 
 def update_score_windows(all_scores):
-    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band)."""
+    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band, model_version)."""
     if len(all_scores) == 0:
         return
 
@@ -341,12 +341,14 @@ def update_score_windows(all_scores):
         win_start = win_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         win_end = win_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"))
+        ver = rec.get("model_version")
+        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"), ver)
         if key not in buckets:
             buckets[key] = {
                 "window": {"start": win_start, "end": win_end},
                 "bot": rec.get("bot"),
                 "size_band": rec.get("size_band"),
+                "model_version": ver,
                 "prose_count": 0,
                 "scored_count": 0,
                 "deletion_only_count": 0,
@@ -399,6 +401,7 @@ def update_score_windows(all_scores):
             "window": b["window"],
             "bot": b["bot"],
             "size_band": b["size_band"],
+            "model_version": b["model_version"],
             "prose_count": b["prose_count"],
             "scored_count": b["scored_count"],
             "deletion_only_count": b["deletion_only_count"],
@@ -410,7 +413,13 @@ def update_score_windows(all_scores):
         })
 
     summary_rows.sort(
-        key=lambda r: (r["window"]["start"], r["window"]["end"], str(r["bot"]), str(r["size_band"]))
+        key=lambda r: (
+            r["window"]["start"],
+            r["window"]["end"],
+            str(r["bot"]),
+            str(r["size_band"]),
+            str(r["model_version"]),
+        )
     )
     latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
     write_json_atomic(latest_score_win_path, summary_rows)

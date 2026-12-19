@@ -1297,6 +1297,71 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
+        # TEST 14: model_version separation in latest_score_windows.json
+        # ------------------------------------------------------------
+        print("\n=== Test 14: model_version separation in score windows ===")
+
+        t14_dir = os.path.join(current_dir, "_tmp_test_t14")
+        if os.path.exists(t14_dir):
+            shutil.rmtree(t14_dir)
+        os.makedirs(t14_dir, exist_ok=True)
+
+        try:
+            spark_streaming.WINDOW_DIR = t14_dir
+
+            mixed_version_scores = [
+                {
+                    "event_ts": "2026-01-01T14:02:00Z",
+                    "bot": False,
+                    "size_band": "8–24",
+                    "model_version": "fallback-v0",
+                    "deletion_only": False,
+                    "ai_score": 0.2,
+                    "high_score": False,
+                    "end_to_end_delay": None,
+                },
+                {
+                    "event_ts": "2026-01-01T14:02:00Z",
+                    "bot": False,
+                    "size_band": "8–24",
+                    "model_version": "tfidf-v1",
+                    "deletion_only": False,
+                    "ai_score": 0.9,
+                    "high_score": True,
+                    "end_to_end_delay": None,
+                },
+            ]
+            spark_streaming.update_score_windows(mixed_version_scores)
+            with open(os.path.join(t14_dir, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                ver_wins = json.load(f)
+        finally:
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(t14_dir):
+                shutil.rmtree(t14_dir)
+
+        by_version = {}
+        for w in ver_wins:
+            by_version[w["model_version"]] = w
+
+        if (
+            len(ver_wins) == 2
+            and "fallback-v0" in by_version
+            and "tfidf-v1" in by_version
+            and by_version["fallback-v0"]["scored_count"] == 1
+            and by_version["fallback-v0"]["avg_ai_score"] == 0.2
+            and by_version["fallback-v0"]["high_score_share"] == 0.0
+            and by_version["tfidf-v1"]["scored_count"] == 1
+            and by_version["tfidf-v1"]["avg_ai_score"] == 0.9
+            and by_version["tfidf-v1"]["high_score_share"] == 1.0
+        ):
+            print("PASS: score windows kept fallback-v0 and tfidf-v1 separate without mixing or double-counting")
+            passed += 1
+        else:
+            print("FAIL: model_version separation check failed")
+            print("ver_wins:", ver_wins)
+            failed += 1
+
+        # ------------------------------------------------------------
         # Final summary
         # ------------------------------------------------------------
         print(f"\nDone: {passed} passed, {failed} failed.")
