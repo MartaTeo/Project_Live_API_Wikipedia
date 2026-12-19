@@ -113,7 +113,7 @@ Report counts and metrics per dataset. GEN and MixSet cover general rewriting, w
 
 | Course concept | Design choice | How we’ll tell if it works |
 |---|---|---|
-| **Topics, keys and partitions** | Keep raw Kafka events available for replay. Key article edits by wiki and page ID to keep page-local arrival order within a partition while distributing pages across partitions. | Replay a capture and inspect per-partition counts. Check for skew when one page is unusually active. |
+| **Topics, keys and partitions** | Keep raw Kafka events available for replay. Key page actions by wiki, namespace, and normalized title to keep observed page-local order within a partition. | Replay a capture and inspect per-partition counts. Check for skew when one page is unusually active. |
 | **Offsets, recovery and replay** | Use a Spark checkpoint for each query. Run experiments with separate checkpoints and explicit starting offsets. Use wiki + revision ID + model version for idempotent writes of scores. | Stop and restart mid-capture. Compare unique revision counts and verify that replaying a batch does not inflate stored scores. |
 | **Schema and cleaning** | Parse typed fields, preserve raw events and record why edits were excluded. Keep article edits with usable timestamps and revision IDs. Track malformed rows and diff failures explicitly. | Reconcile received, filtered, failed and scored records across stages. Exercise malformed, duplicate and missing-ID examples using replay. |
 | **Event time, windows and late data** | Start with **five-minute tumbling windows** for comparable dashboard buckets and a **two-minute watermark** as a pilot setting. Carry source timestamps through enrichment. | Inject delayed events on replay and observe which windows update. Tune the watermark against measured lag and verify the treatment of late arrivals. |
@@ -139,7 +139,17 @@ Report counts and metrics per dataset. GEN and MixSet cover general rewriting, w
 | High-score share | Edits at or above the frozen threshold ÷ scored edits, per group |
 | End-to-end delay | Seconds from Wikimedia event timestamp to stored score |
 
-**First decision point.** Try a **30-minute pilot**. Aim for **30 usable prose diffs per bot-flag group** for an initial descriptive comparison. If prose bot edits are scarce, extend the capture and show routine bot changes as a distinct stress test. Record failures and exclusions so a percentage never hides a small or biased sample.
+### Diff-enrichment pilot
+
+The [one-minute live run](pilot_results.json) fetched all **34/34** sampled diffs. The prose filter kept **0/14** bot-marked diffs and **3/20 (15%)** unflagged diffs. That gives **zero size-matched pairs** in this run. The **30 comparable prose diffs per group** target remains open.
+
+Click through [the pilot script](pilot_diff.py) or rerun it from the project directory. It only needs Python 3 and network access. Use an email or public project URL as the Wikimedia request contact.
+
+```bash
+python3 pilot_diff.py --contact https://github.com/MartaTeo/Project_Live_API_Wikipedia --seconds 60 --per-group 20 --output pilot_rerun.json
+```
+
+The script takes a seeded random sample within each bot-flag group and retrieves the old-to-new diff. Its conservative heuristic ignores common markup and counts candidates with at least eight added or removed prose words. It reports the smaller group count within each size band as the number of possible pairs. Size matching alone gives limited comparability across different edit tasks. For a longer capture, omit the two limits to use the 30-minute and 120-per-group defaults.
 
 ---
 
@@ -166,16 +176,30 @@ python3 live.py
 | [`live_dashboard.py`](live_dashboard.py) | Displays descriptive live metrics directly from Wikimedia. |
 | [`wiki_stream_overview.html`](wiki_stream_overview.html) | Records the original architecture sketch and sample. |
 
-### Final setup commands · before submission
+### Open Step 2 · Live diffs
 
-Once the integrated entry points exist, document and verify these steps from a clean checkout, in this order.
+Run the second dashboard alongside the original on a different port:
 
-1. Start the project’s services with Docker Compose (`docker compose up -d`, or `docker-compose up -d` for a legacy installation).
-2. Document the Kafka broker address, topic names, and topic creation or verification commands. Add the exact command to launch the Wikimedia producer.
-3. Add the exact `spark-submit` command, including the Spark–Kafka connector, the streaming job path, and the checkpoint and output settings.
-4. Add the Streamlit command for the integrated dashboard and verify that a live edit reaches it.
+```bash
+python3 -m pip install 'streamlit>=1.51,<2'
+python3 -m streamlit run live_diff_dashboard.py --server.port 8502
+```
 
-The integrated Compose configuration and Kafka and Spark entry points are pending. The prototype commands above are available now.
+[Step 2](live_diff_dashboard.py) opens on **Page Activity**. Follow bot-marked actions after unflagged actions on the same page, page deletions or net byte decreases under ten minutes after the last edit or creation, and rapid repeats by the same bot. Use the linked revisions and logs to inspect each sequence. The edition overview ranks by page actions, bot-marked actions, or bot share. Select an edition to see its action breakdown, how much activity comes from its leading bot accounts, and recent events with source links. Percentages describe the observation window and must be read alongside counts.
+
+The **Revision Comparison** tab shows which sampled English Wikipedia revisions were retrieved, which contain prose changes, and how many edits from the two groups could be paired by size. It also shows the sampled before-and-after lines. It refreshes every two seconds and uses five UTC minute bins based on arrival time. A bounded background worker samples both groups and backs off on API limits. Set `WIKIMEDIA_CONTACT` to override the project URL in the Wikimedia request contact. The dashboard shares the pilot’s diff and prose rules. It shows enrichment results before the Kafka, Spark, and ML integration.
+
+### Start Kafka
+
+From the repository root:
+
+```bash
+cd kafka
+docker compose --profile live up --build -d
+docker compose --profile live logs -f producer revisions
+```
+
+The [Kafka handoff](kafka/README.md) includes host and container broker addresses, topic schemas, retention, recovery behavior, and an offline replay path. Spark can use raw page events and sampled revision comparisons as separate inputs. The project still needs the Spark job, its `spark-submit` command, and a dashboard connected to Spark’s output.
 
 ---
 
@@ -190,9 +214,11 @@ The integrated Compose configuration and Kafka and Spark entry points are pendin
 ### What remains for submission
 
 - ✅ **Done** · Explore the source and build a direct-feed dashboard prototype.
-- [ ] Pilot diff enrichment and count comparable prose edits.
+- ✅ **Done** · Run an initial diff-enrichment pilot and count comparable prose edits.
+- [ ] Gather a larger matched prose sample before comparing live score distributions.
 - [ ] Train and evaluate the text baseline and revision comparison.
-- [ ] Connect Kafka, Spark Structured Streaming, the model and the dashboard.
+- ✅ **Done** · Provide Kafka ingestion, sampled revision comparisons, and replay topics for the Spark handoff.
+- [ ] Connect Spark Structured Streaming, the model, and the dashboard to the Kafka inputs.
 - [ ] Verify replay, restart behavior and late-event handling.
-- [ ] Verify and document the Docker Compose, Kafka, `spark-submit`, and integrated dashboard commands from a clean checkout.
+- [ ] Verify and document the `spark-submit` and integrated dashboard commands from a clean checkout.
 - [ ] Submit the final code, README and `report.pdf` on `main`. Both partners work on individual branches and document their contributions with regular commits.

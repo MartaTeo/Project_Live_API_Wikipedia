@@ -1,0 +1,212 @@
+{
+  "capture_seconds_requested": 60,
+  "capture_error": null,
+  "api_backoff": false,
+  "sample_limit_per_group": 20,
+  "seed": 27,
+  "groups": {
+    "bot_marked": {
+      "eligible": 0,
+      "sampled": 0,
+      "attempted": 0,
+      "fetched": 0,
+      "failed": 0,
+      "skipped": 0,
+      "prose_candidates": 0,
+      "diff_success_pct": null,
+      "prose_yield_pct": null,
+      "size_bands": {
+        "8–24": 0,
+        "25–74": 0,
+        "75+": 0
+      }
+    },
+    "unflagged": {
+      "eligible": 65,
+      "sampled": 20,
+      "attempted": 20,
+      "fetched": 20,
+      "failed": 0,
+      "skipped": 0,
+      "prose_candidates": 1,
+      "diff_success_pct": 100.0,
+      "prose_yield_pct": 5.0,
+      "size_bands": {
+        "8–24": 1,
+        "25–74": 0,
+        "75+": 0
+      }
+    }
+  },
+  "comparable_pairs_by_size": {
+    "8–24": 0,
+    "25–74": 0,
+    "75+": 0
+  },
+  "comparable_pairs_total": 0,
+  "records": {
+    "bot_marked": [],
+    "unflagged": [
+      {
+        "old_revision": 1390479382,
+        "new_revision": 1391486715,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391372174,
+        "new_revision": 1391486622,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1351250707,
+        "new_revision": 1391486676,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1387768844,
+        "new_revision": 1391486710,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391486663,
+        "new_revision": 1391486694,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1388162897,
+        "new_revision": 1391486701,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391486583,
+        "new_revision": 1391486672,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 2,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391336692,
+        "new_revision": 1391486638,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 310170539,
+        "new_revision": 1391486725,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391484803,
+        "new_revision": 1391486663,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1369994275,
+        "new_revision": 1391486644,
+        "status": "fetched",
+        "removed_words": 1,
+        "added_words": 1,
+        "size_band": null
+      },
+      {
+        "old_revision": 175489284,
+        "new_revision": 1391486689,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1387313233,
+        "new_revision": 1391486733,
+        "status": "fetched",
+        "removed_words": 21,
+        "added_words": 0,
+        "size_band": "8–24"
+      },
+      {
+        "old_revision": 1391293577,
+        "new_revision": 1391486649,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391486693,
+        "new_revision": 1391486731,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1390526861,
+        "new_revision": 1391486684,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391480063,
+        "new_revision": 1391486723,
+        "status": "fetched",
+        "removed_words": 1,
+        "added_words": 1,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391485930,
+        "new_revision": 1391486636,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1391355757,
+        "new_revision": 1391486729,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      },
+      {
+        "old_revision": 1387599017,
+        "new_revision": 1391486660,
+        "status": "fetched",
+        "removed_words": 0,
+        "added_words": 0,
+        "size_band": null
+      }
+    ]
+  }
+}
