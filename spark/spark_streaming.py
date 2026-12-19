@@ -46,7 +46,8 @@ REPO_ROOT = os.path.dirname(current_dir)
 MODEL_PATH = os.getenv("MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector.joblib"))
 AI_THRESHOLD = float(os.getenv("AI_THRESHOLD", "0.5"))
 WATERMARK_MINUTES = 2
-REVISIONS_WATERMARK = os.getenv("REVISIONS_WATERMARK", "15 minutes")
+REVISIONS_WATERMARK_MINUTES = int(os.getenv("REVISIONS_WATERMARK_MINUTES", "15"))
+REVISIONS_WATERMARK = f"{REVISIONS_WATERMARK_MINUTES} minutes"
 MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "5000")
 
 OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
@@ -368,10 +369,11 @@ def update_score_windows(all_scores):
             b["delay_sum"] += float(rec["end_to_end_delay"])
             b["delay_count"] += 1
 
+    # Match the 15-minute revisions watermark so buckets stay "provisional" while delayed diffs can still arrive
     watermark_str = None
     if newest_event_ts is not None:
         newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
-        watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
+        watermark_dt = newest_dt - timedelta(minutes=REVISIONS_WATERMARK_MINUTES)
         watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     summary_rows = []
@@ -934,7 +936,7 @@ def main():
     valid_df = (
         checked_df
         .filter(col("error").isNull())
-        .withWatermark("event_ts", "2 minutes")
+        .withWatermark("event_ts", f"{WATERMARK_MINUTES} minutes")
         .dropDuplicatesWithinWatermark(["event_id"])
     )
 

@@ -1216,6 +1216,87 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
+        # TEST 13: Score windows stay provisional until the 15-min revision watermark passes
+        # ------------------------------------------------------------
+        print("\n=== Test 13: Score window 15-minute watermark closure ===")
+
+        t13_dir = os.path.join(current_dir, "_tmp_test_t13")
+        if os.path.exists(t13_dir):
+            shutil.rmtree(t13_dir)
+        os.makedirs(t13_dir, exist_ok=True)
+
+        try:
+            spark_streaming.WINDOW_DIR = t13_dir
+
+            # Step 1: events at 14:02 and 14:10 -> watermark is 14:10 - 15m = 13:55 (< 14:05), so [14:00, 14:05) stays provisional
+            sample_scores_early = [
+                {
+                    "event_ts": "2026-01-01T14:02:00Z",
+                    "bot": False,
+                    "size_band": "8–24",
+                    "deletion_only": False,
+                    "ai_score": 0.4,
+                    "high_score": False,
+                    "end_to_end_delay": None,
+                },
+                {
+                    "event_ts": "2026-01-01T14:10:00Z",
+                    "bot": False,
+                    "size_band": "8–24",
+                    "deletion_only": False,
+                    "ai_score": 0.6,
+                    "high_score": True,
+                    "end_to_end_delay": None,
+                },
+            ]
+            spark_streaming.update_score_windows(sample_scores_early)
+            with open(os.path.join(t13_dir, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                early_wins = json.load(f)
+
+            # Step 2: event at 14:22 -> watermark is 14:22 - 15m = 14:07 (>= 14:05), so [14:00, 14:05) flips to closed
+            sample_scores_later = sample_scores_early + [
+                {
+                    "event_ts": "2026-01-01T14:22:00Z",
+                    "bot": False,
+                    "size_band": "8–24",
+                    "deletion_only": False,
+                    "ai_score": 0.3,
+                    "high_score": False,
+                    "end_to_end_delay": None,
+                },
+            ]
+            spark_streaming.update_score_windows(sample_scores_later)
+            with open(os.path.join(t13_dir, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                later_wins = json.load(f)
+        finally:
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(t13_dir):
+                shutil.rmtree(t13_dir)
+
+        early_1400_status = None
+        for w in early_wins:
+            if w["window"]["start"] == "2026-01-01T14:00:00Z":
+                early_1400_status = w["status"]
+
+        later_statuses = {}
+        for w in later_wins:
+            later_statuses[w["window"]["start"]] = w["status"]
+
+        if (
+            early_1400_status == "provisional"
+            and later_statuses.get("2026-01-01T14:00:00Z") == "closed"
+            and later_statuses.get("2026-01-01T14:10:00Z") == "provisional"
+            and later_statuses.get("2026-01-01T14:20:00Z") == "provisional"
+        ):
+            print("PASS: score window stayed provisional at +8 min and closed once the 15-min revision watermark passed")
+            passed += 1
+        else:
+            print("FAIL: score window watermark closure check failed")
+            print("early_wins:", early_wins)
+            print("later_wins:", later_wins)
+            failed += 1
+
+        # ------------------------------------------------------------
         # Final summary
         # ------------------------------------------------------------
         print(f"\nDone: {passed} passed, {failed} failed.")
