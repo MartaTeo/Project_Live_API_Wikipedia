@@ -441,6 +441,7 @@ def main():
         # Save outputs into a small temporary test folder, then remove it after checking
         old_output_dir = spark_streaming.OUTPUT_DIR
         old_metrics_file = spark_streaming.METRICS_FILE
+        old_window_dir_global = spark_streaming.WINDOW_DIR
         test_output_dir = os.path.join(current_dir, "_tmp_test_output")
         if os.path.exists(test_output_dir):
             shutil.rmtree(test_output_dir)
@@ -449,6 +450,7 @@ def main():
         try:
             spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
             spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(test_output_dir, "window_metrics")
             spark_streaming.score_revisions(rev_df, batch_id=0)
 
             with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
@@ -460,6 +462,7 @@ def main():
         finally:
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
             if os.path.exists(test_output_dir):
                 shutil.rmtree(test_output_dir)
 
@@ -523,9 +526,12 @@ def main():
             shutil.rmtree(test_output_dir)
         os.makedirs(test_output_dir, exist_ok=True)
 
+        old_model = spark_streaming.model
         try:
+            spark_streaming.model = None
             spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
             spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(test_output_dir, "window_metrics")
             spark_streaming.score_revisions(live_rev_df, batch_id=1)
 
             with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
@@ -535,8 +541,10 @@ def main():
             with open(live_scored_file, "r", encoding="utf-8") as f:
                 live_record = json.loads(f.readline())
         finally:
+            spark_streaming.model = old_model
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
             if os.path.exists(test_output_dir):
                 shutil.rmtree(test_output_dir)
 
@@ -791,6 +799,7 @@ def main():
         try:
             spark_streaming.OUTPUT_DIR = os.path.join(idem_dir, "scored_edits")
             spark_streaming.METRICS_FILE = os.path.join(idem_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(idem_dir, "window_metrics")
 
             # 1. Run batch 0 twice (simulates a crash/retry before checkpoint commit)
             spark_streaming.score_revisions(rev_df, batch_id=0)
@@ -840,6 +849,7 @@ def main():
         finally:
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
             if os.path.exists(idem_dir):
                 shutil.rmtree(idem_dir)
 
@@ -1016,6 +1026,193 @@ def main():
             print("FAIL: Test 11 edge-case check failed")
             print(edge_rows)
             print("zero_ts_rev_row:", zero_ts_rev_row)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 12: Stage counts vs DLQ, 5-min score windows, 1600-char excerpts, pure deletion, threshold
+        # ------------------------------------------------------------
+        print("\n=== Test 12: Stage counts vs DLQ, score windows, 1600-char text, and pure deletions ===")
+
+        bug5_dir = os.path.join(current_dir, "_tmp_test_bug5")
+        if os.path.exists(bug5_dir):
+            shutil.rmtree(bug5_dir)
+        os.makedirs(bug5_dir, exist_ok=True)
+
+        old_invalid_dir = spark_streaming.INVALID_DIR
+        old_stage_file = spark_streaming.STAGE_COUNTS_FILE
+        old_threshold = spark_streaming.AI_THRESHOLD
+
+        try:
+            spark_streaming.INVALID_DIR = os.path.join(bug5_dir, "invalid_events")
+            spark_streaming.STAGE_COUNTS_FILE = os.path.join(bug5_dir, "stage_counts.jsonl")
+            spark_streaming.OUTPUT_DIR = os.path.join(bug5_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(bug5_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(bug5_dir, "window_metrics")
+            spark_streaming.model = None
+            spark_streaming.AI_THRESHOLD = 0.8
+
+            # Part A: mix of valid enwiki edit + normal French edit + broken JSON
+            stage_raw_df = spark.createDataFrame(
+                [(valid_event,), (french_event,), (bad_json,)],
+                ["raw_value"],
+            )
+            stage_checked_df = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(stage_raw_df))
+            spark_streaming.save_invalid(stage_checked_df, batch_id=0)
+
+            with open(spark_streaming.STAGE_COUNTS_FILE, "r", encoding="utf-8") as f:
+                stage_row = json.loads(f.readline())
+
+            dlq_rows = []
+            dlq_file = os.path.join(spark_streaming.INVALID_DIR, "invalid_batch_0.jsonl")
+            with open(dlq_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        dlq_rows.append(json.loads(line))
+
+            # Part B: long 1200-char prose edit (75+), pure deletion (after=""), and failed diff
+            long_prose = " ".join(["sentence"] * 130)  # > 1000 chars, placeholder score = 0.95 (>= 0.8)
+            rev_long = json.dumps({
+                "schema_version": 1,
+                "source": "replay",
+                "event_id": "b5-1",
+                "server_name": "en.wikipedia.org",
+                "title": "Long_Article",
+                "namespace": 0,
+                "timestamp": 1767276120,  # 14:02 UTC
+                "bot": False,
+                "old_revision": 5001,
+                "new_revision": 5002,
+                "status": "fetched",
+                "error": None,
+                "removed_words": 0,
+                "added_words": 130,
+                "size_band": "75+",
+                "before": "Short intro.",
+                "after": long_prose,
+            })
+            rev_pure_del = json.dumps({
+                "schema_version": 1,
+                "source": "replay",
+                "event_id": "b5-2",
+                "server_name": "en.wikipedia.org",
+                "title": "Deleted_Paragraph",
+                "namespace": 0,
+                "timestamp": 1767276180,  # 14:03 UTC
+                "bot": True,
+                "old_revision": 6001,
+                "new_revision": 6002,
+                "status": "fetched",
+                "error": None,
+                "removed_words": 15,
+                "added_words": 0,
+                "size_band": "8–24",
+                "before": "This whole paragraph of prose was removed completely by a cleanup bot.",
+                "after": "",
+            })
+            rev_fail = json.dumps({
+                "schema_version": 1,
+                "source": "replay",
+                "event_id": "b5-3",
+                "server_name": "en.wikipedia.org",
+                "title": "Rate_Limited",
+                "namespace": 0,
+                "timestamp": 1767276200,
+                "bot": False,
+                "old_revision": 6501,
+                "new_revision": 6502,
+                "status": "failed",
+                "error": "HTTP 429",
+            })
+
+            b5_rev_df = spark_streaming.parse_revisions(
+                spark.createDataFrame([(rev_long,), (rev_pure_del,), (rev_fail,)], ["value"])
+            )
+            spark_streaming.score_revisions(b5_rev_df, batch_id=0)
+
+            b5_scores = []
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        b5_scores.append(json.loads(line))
+
+            b5_fails = []
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "failed_revisions.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        b5_fails.append(json.loads(line))
+
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                score_wins = json.load(f)
+        finally:
+            spark_streaming.INVALID_DIR = old_invalid_dir
+            spark_streaming.STAGE_COUNTS_FILE = old_stage_file
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            spark_streaming.model = old_model
+            spark_streaming.AI_THRESHOLD = old_threshold
+            if os.path.exists(bug5_dir):
+                shutil.rmtree(bug5_dir)
+
+        long_rec = None
+        del_rec = None
+        for r in b5_scores:
+            if r["event_id"] == "b5-1":
+                long_rec = r
+            elif r["event_id"] == "b5-2":
+                del_rec = r
+
+        win_75_ok = False
+        win_del_ok = False
+        for w in score_wins:
+            if (
+                w["window"]["start"] == "2026-01-01T14:00:00Z"
+                and w["bot"] is False
+                and w["size_band"] == "75+"
+                and w["scored_count"] == 1
+                and w["high_score_share"] == 1.0
+            ):
+                win_75_ok = True
+            if (
+                w["window"]["start"] == "2026-01-01T14:00:00Z"
+                and w["bot"] is True
+                and w["size_band"] == "8–24"
+                and w["prose_count"] == 1
+                and w["scored_count"] == 0
+                and w["deletion_only_count"] == 1
+                and w["avg_ai_score"] is None
+            ):
+                win_del_ok = True
+
+        if (
+            stage_row["received"] == 3
+            and stage_row["valid_enwiki_edits"] == 1
+            and stage_row["filtered_non_enwiki"] == 1
+            and stage_row["invalid_json"] == 1
+            and len(dlq_rows) == 1
+            and dlq_rows[0]["error"] == "invalid JSON"
+            and long_rec is not None
+            and len(long_rec["after_text"]) > 1000
+            and long_rec["threshold"] == 0.8
+            and long_rec["high_score"] is True
+            and del_rec is not None
+            and del_rec["deletion_only"] is True
+            and del_rec["ai_score"] is None
+            and del_rec["high_score"] is None
+            and len(b5_fails) == 1
+            and b5_fails[0]["error"] == "HTTP 429"
+            and win_75_ok
+            and win_del_ok
+        ):
+            print("PASS: stage counts separated DLQ, score windows grouped by bot+size_band, full 1600-char text kept, and pure deletions handled")
+            passed += 1
+        else:
+            print("FAIL: Test 12 check failed")
+            print("stage_row:", stage_row)
+            print("dlq_rows:", dlq_rows)
+            print("b5_scores:", b5_scores)
+            print("b5_fails:", b5_fails)
+            print("score_wins:", score_wins)
             failed += 1
 
         # ------------------------------------------------------------

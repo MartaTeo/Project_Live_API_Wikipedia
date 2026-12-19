@@ -42,12 +42,18 @@ STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")
 CHECKPOINT_DIR = os.getenv("CHECKPOINT_DIR", "checkpoints")
 OUTPUT_BASE = os.getenv("OUTPUT_BASE", "output")
 
-MODEL_PATH = "model/ai_detector.joblib"
+REPO_ROOT = os.path.dirname(current_dir)
+MODEL_PATH = os.getenv("MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector.joblib"))
+AI_THRESHOLD = float(os.getenv("AI_THRESHOLD", "0.5"))
 WATERMARK_MINUTES = 2
+REVISIONS_WATERMARK = os.getenv("REVISIONS_WATERMARK", "15 minutes")
+MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "5000")
+
 OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
 INVALID_DIR = os.path.join(OUTPUT_BASE, "invalid_events")
 WINDOW_DIR = os.path.join(OUTPUT_BASE, "window_metrics")
 METRICS_FILE = os.path.join(OUTPUT_BASE, "batch_metrics.jsonl")
+STAGE_COUNTS_FILE = os.path.join(OUTPUT_BASE, "stage_counts.jsonl")
 
 # Pick the Kafka connector jar that matches the installed PySpark version (3.5.x or 4.x)
 spark_version = pyspark.__version__
@@ -223,22 +229,189 @@ def write_jsonl_atomic(path, items):
 
 
 def save_invalid(batch_df, batch_id):
-    rows = batch_df.select("raw_value", "error").collect()
-    if len(rows) == 0:
+    # Step 1: Count every event by validation outcome in Spark (tiny summary, never collects 90% of Wikimedia)
+    counts_rows = batch_df.groupBy("error").count().collect()
+    if len(counts_rows) == 0:
         return
 
-    os.makedirs(INVALID_DIR, exist_ok=True)
-    items = []
-    for row in rows:
-        items.append({
-            "raw_value": row["raw_value"],
-            "error": row["error"],
+    received = 0
+    valid_enwiki_edits = 0
+    filtered_non_enwiki = 0
+    invalid_json = 0
+    missing_server_name = 0
+    bad_timestamp_or_revision = 0
+
+    for row in counts_rows:
+        err = row["error"]
+        cnt = int(row["count"])
+        received += cnt
+        if err is None:
+            valid_enwiki_edits += cnt
+        elif err == "not enwiki article edit":
+            filtered_non_enwiki += cnt
+        elif err == "invalid JSON":
+            invalid_json += cnt
+        elif err == "missing server_name":
+            missing_server_name += cnt
+        else:
+            bad_timestamp_or_revision += cnt
+
+    invalid_total = invalid_json + missing_server_name + bad_timestamp_or_revision
+
+    stage_folder = os.path.dirname(STAGE_COUNTS_FILE)
+    if stage_folder:
+        os.makedirs(stage_folder, exist_ok=True)
+
+    # Upsert stage reconciliation counts by batch_id so crash/retry never duplicates lines
+    stages_by_id = {}
+    if os.path.exists(STAGE_COUNTS_FILE):
+        with open(STAGE_COUNTS_FILE, "r", encoding="utf-8") as sf:
+            for line in sf:
+                line = line.strip()
+                if not line:
+                    continue
+                old_stage = json.loads(line)
+                stages_by_id[old_stage["batch_id"]] = old_stage
+
+    stages_by_id[batch_id] = {
+        "batch_id": batch_id,
+        "received": received,
+        "valid_enwiki_edits": valid_enwiki_edits,
+        "filtered_non_enwiki": filtered_non_enwiki,
+        "invalid_json": invalid_json,
+        "missing_server_name": missing_server_name,
+        "bad_timestamp_or_revision": bad_timestamp_or_revision,
+        "invalid_total": invalid_total,
+    }
+    all_stages = []
+    for key in sorted(stages_by_id.keys()):
+        all_stages.append(stages_by_id[key])
+    write_jsonl_atomic(STAGE_COUNTS_FILE, all_stages)
+
+    # Step 2: Only save genuinely malformed/broken records to invalid_events/ (keep normal traffic out of DLQ)
+    if invalid_total > 0:
+        bad_rows = (
+            batch_df
+            .filter(col("error").isNotNull() & (col("error") != "not enwiki article edit"))
+            .select("raw_value", "error")
+            .collect()
+        )
+        os.makedirs(INVALID_DIR, exist_ok=True)
+        items = []
+        for row in bad_rows:
+            items.append({
+                "raw_value": row["raw_value"],
+                "error": row["error"],
+            })
+        out_path = os.path.join(INVALID_DIR, f"invalid_batch_{batch_id}.jsonl")
+        write_jsonl_atomic(out_path, items)
+        print(
+            f"Stage counts (batch {batch_id}): received={received}, valid={valid_enwiki_edits}, "
+            f"filtered={filtered_non_enwiki}, dlq={len(items)} -> {out_path}"
+        )
+    else:
+        print(
+            f"Stage counts (batch {batch_id}): received={received}, valid={valid_enwiki_edits}, "
+            f"filtered={filtered_non_enwiki}, dlq=0"
+        )
+
+
+def update_score_windows(all_scores):
+    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band)."""
+    if len(all_scores) == 0:
+        return
+
+    os.makedirs(WINDOW_DIR, exist_ok=True)
+
+    buckets = {}
+    newest_event_ts = None
+
+    for rec in all_scores:
+        ts_str = rec.get("event_ts")
+        if ts_str is None:
+            continue
+
+        if newest_event_ts is None or ts_str > newest_event_ts:
+            newest_event_ts = ts_str
+
+        dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%SZ")
+        win_start_dt = dt.replace(minute=(dt.minute // 5) * 5, second=0, microsecond=0)
+        win_end_dt = win_start_dt + timedelta(minutes=5)
+        win_start = win_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        win_end = win_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"))
+        if key not in buckets:
+            buckets[key] = {
+                "window": {"start": win_start, "end": win_end},
+                "bot": rec.get("bot"),
+                "size_band": rec.get("size_band"),
+                "prose_count": 0,
+                "scored_count": 0,
+                "deletion_only_count": 0,
+                "high_score_count": 0,
+                "score_sum": 0.0,
+                "delay_sum": 0.0,
+                "delay_count": 0,
+            }
+
+        b = buckets[key]
+        b["prose_count"] += 1
+        if rec.get("deletion_only"):
+            b["deletion_only_count"] += 1
+        if rec.get("ai_score") is not None:
+            b["scored_count"] += 1
+            b["score_sum"] += float(rec["ai_score"])
+            if rec.get("high_score") is True:
+                b["high_score_count"] += 1
+        if rec.get("end_to_end_delay") is not None:
+            b["delay_sum"] += float(rec["end_to_end_delay"])
+            b["delay_count"] += 1
+
+    watermark_str = None
+    if newest_event_ts is not None:
+        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+        watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
+        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    summary_rows = []
+    for b in buckets.values():
+        if b["scored_count"] > 0:
+            avg_score = round(b["score_sum"] / b["scored_count"], 3)
+            high_share = round(b["high_score_count"] / b["scored_count"], 3)
+        else:
+            avg_score = None
+            high_share = None
+
+        if b["delay_count"] > 0:
+            avg_delay = round(b["delay_sum"] / b["delay_count"], 2)
+        else:
+            avg_delay = None
+
+        if watermark_str is not None and b["window"]["end"] <= watermark_str:
+            status = "closed"
+        else:
+            status = "provisional"
+
+        summary_rows.append({
+            "window": b["window"],
+            "bot": b["bot"],
+            "size_band": b["size_band"],
+            "prose_count": b["prose_count"],
+            "scored_count": b["scored_count"],
+            "deletion_only_count": b["deletion_only_count"],
+            "high_score_count": b["high_score_count"],
+            "high_score_share": high_share,
+            "avg_ai_score": avg_score,
+            "avg_delay_sec": avg_delay,
+            "status": status,
         })
 
-    out_path = os.path.join(INVALID_DIR, f"invalid_batch_{batch_id}.jsonl")
-    write_jsonl_atomic(out_path, items)
-
-    print(f"Invalid/skipped events (batch {batch_id}): saved {len(items)} rows -> {out_path}")
+    summary_rows.sort(
+        key=lambda r: (r["window"]["start"], r["window"]["end"], str(r["bot"]), str(r["size_band"]))
+    )
+    latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
+    write_json_atomic(latest_score_win_path, summary_rows)
 
 
 def score_revisions(batch_df, batch_id):
@@ -254,21 +427,25 @@ def score_revisions(batch_df, batch_id):
     attempted = len(rows)
     fetched = 0
     batch_scores_by_key = {}
+    batch_failures_by_key = {}
 
     # Separate retrieval and scoring counters by bot flag (matches README sections 04 and 05)
     bot_attempted = 0
     bot_fetched = 0
     bot_usable = 0
+    bot_scored = 0
     bot_high_score = 0
 
     human_attempted = 0
     human_fetched = 0
     human_usable = 0
+    human_scored = 0
     human_high_score = 0
 
     unknown_bot_attempted = 0
     unknown_bot_fetched = 0
     unknown_bot_usable = 0
+    deletion_only_count = 0
 
     for row in rows:
         is_bot = row["bot"]
@@ -289,6 +466,20 @@ def score_revisions(batch_df, batch_id):
             else:
                 unknown_bot_fetched += 1
         else:
+            fail_key = f"{row['event_id']}:{row['new_revision']}"
+            batch_failures_by_key[fail_key] = {
+                "fail_key": fail_key,
+                "event_id": row["event_id"],
+                "source": row["source"],
+                "server_name": row["server_name"],
+                "event_ts": format_utc(row["event_ts"]),
+                "title": row["title"],
+                "old_revision": row["old_revision"],
+                "new_revision": row["new_revision"],
+                "bot": is_bot,
+                "status": row["status"],
+                "error": row["error"],
+            }
             continue
 
         # Only score diffs that Marta's worker marked as usable prose (size_band is not None)
@@ -300,18 +491,32 @@ def score_revisions(batch_df, batch_id):
 
         after_txt = row["after"] or ""
         before_txt = row["before"] or ""
-        score = predict_ai_score(after_txt)
-        is_high = score >= 0.5
+
+        # Pure deletions have empty after_txt; do not feed "" into the text-only classifier
+        if not after_txt.strip():
+            deletion_only = True
+            score = None
+            is_high = None
+        else:
+            deletion_only = False
+            score = round(predict_ai_score(after_txt), 3)
+            is_high = score >= AI_THRESHOLD
 
         if score_key not in batch_scores_by_key:
+            if deletion_only:
+                deletion_only_count += 1
             if is_bot is True:
                 bot_usable += 1
-                if is_high:
-                    bot_high_score += 1
+                if score is not None:
+                    bot_scored += 1
+                    if is_high:
+                        bot_high_score += 1
             elif is_bot is False:
                 human_usable += 1
-                if is_high:
-                    human_high_score += 1
+                if score is not None:
+                    human_scored += 1
+                    if is_high:
+                        human_high_score += 1
             else:
                 unknown_bot_usable += 1
 
@@ -339,10 +544,12 @@ def score_revisions(batch_df, batch_id):
             "removed_words": row["removed_words"],
             "added_words": row["added_words"],
             "size_band": row["size_band"],
-            "before_text": before_txt[:400],
-            "after_text": after_txt[:400],
-            "ai_score": round(score, 3),
+            "before_text": before_txt[:1600],
+            "after_text": after_txt[:1600],
+            "deletion_only": deletion_only,
+            "ai_score": score,
             "high_score": is_high,
+            "threshold": AI_THRESHOLD,
             "end_to_end_delay": delay_sec,
             "model_version": model_version,
         }
@@ -371,13 +578,13 @@ def score_revisions(batch_df, batch_id):
     else:
         human_diff_success = None
 
-    if bot_usable > 0:
-        bot_high_score_share = round(bot_high_score / bot_usable, 3)
+    if bot_scored > 0:
+        bot_high_score_share = round(bot_high_score / bot_scored, 3)
     else:
         bot_high_score_share = None
 
-    if human_usable > 0:
-        human_high_score_share = round(human_high_score / human_usable, 3)
+    if human_scored > 0:
+        human_high_score_share = round(human_high_score / human_scored, 3)
     else:
         human_high_score_share = None
 
@@ -387,16 +594,19 @@ def score_revisions(batch_df, batch_id):
         "attempted": attempted,
         "fetched": fetched,
         "usable_prose": usable,
+        "deletion_only": deletion_only_count,
         "diff_success": diff_success,
         "prose_yield": prose_yield,
         "bot_attempted": bot_attempted,
         "bot_fetched": bot_fetched,
         "bot_usable": bot_usable,
+        "bot_scored": bot_scored,
         "bot_diff_success": bot_diff_success,
         "bot_high_score_share": bot_high_score_share,
         "human_attempted": human_attempted,
         "human_fetched": human_fetched,
         "human_usable": human_usable,
+        "human_scored": human_scored,
         "human_diff_success": human_diff_success,
         "human_high_score_share": human_high_score_share,
         "unknown_bot_attempted": unknown_bot_attempted,
@@ -420,9 +630,30 @@ def score_revisions(batch_df, batch_id):
         all_metrics.append(metrics_by_id[key])
     write_jsonl_atomic(METRICS_FILE, all_metrics)
 
+    # Save failed diff retrievals separately so the dashboard can inspect retrieval failures
+    if len(batch_failures_by_key) > 0:
+        fail_file = os.path.join(OUTPUT_DIR, "failed_revisions.jsonl")
+        fails_by_key = {}
+        if os.path.exists(fail_file):
+            with open(fail_file, "r", encoding="utf-8") as ff:
+                for line in ff:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    old_fail = json.loads(line)
+                    fails_by_key[old_fail["fail_key"]] = old_fail
+
+        for key, item in batch_failures_by_key.items():
+            fails_by_key[key] = item
+
+        all_fails = list(fails_by_key.values())
+        all_fails.sort(key=lambda r: (r["event_ts"] or "", r["fail_key"]))
+        write_jsonl_atomic(fail_file, all_fails)
+
     # Save scored edits:
     # 1. Per-batch snapshot (batch_<id>.jsonl)
     # 2. Deduplicated master file (scores.jsonl) upserted by score_key so replay/restart never inflates counts
+    # 3. 5-minute event-time score windows (window_metrics/latest_score_windows.json) by bot and size_band
     new_scores = 0
     duplicate_scores = 0
     total_stored = 0
@@ -452,6 +683,7 @@ def score_revisions(batch_df, batch_id):
         all_scores.sort(key=lambda r: (r["event_ts"] or "", r["score_key"]))
         write_jsonl_atomic(scores_file, all_scores)
         total_stored = len(all_scores)
+        update_score_windows(all_scores)
 
     print(
         f"Revisions batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
@@ -690,13 +922,13 @@ def main():
         .option("kafka.bootstrap.servers", KAFKA_SERVER)
         .option("subscribe", RAW_TOPIC)
         .option("startingOffsets", STARTING_OFFSETS)
+        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+        .option("failOnDataLoss", "false")
         .load()
     )
     raw_df = raw_kafka_df.select(col("value").cast("string").alias("raw_value"))
     parsed_df = parse_raw_events(raw_df)
     checked_df = validate_raw_events(parsed_df)
-
-    invalid_df = checked_df.filter(col("error").isNotNull())
 
     # Bounded deduplication: drop duplicate event_ids inside the 2-minute watermark
     valid_df = (
@@ -706,9 +938,9 @@ def main():
         .dropDuplicatesWithinWatermark(["event_id"])
     )
 
-    # Query 1: Save rejected / non-article events (safe with auto_create_topics=false)
+    # Query 1: Track stage counts and save only genuinely malformed/broken events to invalid_events/
     invalid_query = (
-        invalid_df.writeStream
+        checked_df.writeStream
         .trigger(processingTime="10 seconds")
         .foreachBatch(save_invalid)
         .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "invalid"))
@@ -788,12 +1020,14 @@ def main():
         .option("kafka.bootstrap.servers", KAFKA_SERVER)
         .option("subscribe", REVISIONS_TOPIC)
         .option("startingOffsets", STARTING_OFFSETS)
+        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+        .option("failOnDataLoss", "false")
         .load()
     )
 
     revisions_df = (
         parse_revisions(rev_kafka_df)
-        .withWatermark("event_ts", "2 minutes")
+        .withWatermark("event_ts", REVISIONS_WATERMARK)
         .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
     )
 
