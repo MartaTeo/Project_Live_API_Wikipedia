@@ -1,3 +1,15 @@
+"""
+Live Kafka test producer to watch malformed JSON, deduplication, late events
+(inside vs outside the 2-minute watermark), and 2-minute session bursts.
+
+Note: By default this sends synthetic test events to wiki.replay.raw.v1.
+Reset the replay topic (or recreate Kafka volumes) afterwards if you want
+the clean 6-event fixture back.
+
+Run while spark/spark_streaming.py is running on the same RAW_TOPIC:
+    python3 spark/test_late_events.py
+"""
+
 import json
 import os
 import sys
@@ -56,49 +68,61 @@ def main():
     now = datetime.now(timezone.utc)
     base_rev = int(time.time())
 
-    # 1. Invalid JSON -> should go to output/invalid_events/ ("invalid JSON")
+    # ------------------------------------------------------------
+    # Batch 1: bad JSON, non-English edit, and a 2-edit session [now, now + 2m30s)
+    # After Spark processes this batch, the 2-min watermark moves to (now + 30s) - 2m = now - 1m30s
+    # ------------------------------------------------------------
     print("1. Sending malformed JSON (expect invalid JSON)...")
     producer.send(RAW_TOPIC, key="test:bad", value="THIS_IS_NOT_JSON")
 
-    # 2. Non-English edit -> should go to output/invalid_events/ ("not enwiki article edit")
     print("2. Sending French Wikipedia edit (expect not enwiki article edit)...")
     producer.send(RAW_TOPIC, key="fr.wikipedia.org|0|Page FR", value=make_edit(now, base_rev + 1, title="Page FR", server="fr.wikipedia.org"))
 
-    # 3. Normal current edit -> sets watermark near 'now'
-    print("3. Sending current English edit (on time)...")
+    print(f"3. Sending current English edit at {iso_utc(now)} (on time)...")
     producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Watermark Test Page", value=make_edit(now, base_rev + 2, title="Watermark Test Page", bot=False))
 
-    # 4. Duplicate of event #3 (same meta.id) -> should be counted only once
     print("4. Sending duplicate of event #3 (expect deduplicated)...")
     producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Watermark Test Page", value=make_edit(now, base_rev + 2, title="Watermark Test Page", bot=False))
 
-    # 5. Bot edit 30s later with underscore title -> groups with #3 in 2-min session window
-    print("5. Sending bot edit on the same page with underscore title (expect session burst)...")
-    producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Watermark Test Page", value=make_edit(now + timedelta(seconds=30), base_rev + 3, title="Watermark_Test_Page", bot=True))
+    session_second_time = now + timedelta(seconds=30)
+    print(f"5. Sending bot edit at {iso_utc(session_second_time)} with underscore title -> session [T, T+2m30s)...")
+    producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Watermark Test Page", value=make_edit(session_second_time, base_rev + 3, title="Watermark_Test_Page", bot=True))
 
     producer.flush()
-    print("Waiting 12 seconds so Spark processes the first batch and advances the watermark...")
-    time.sleep(12)
+    print("Waiting 15 seconds so Spark finishes batch 1 and advances the watermark to T - 1m30s...")
+    time.sleep(15)
 
-    # 6. Slightly late edit (1 min ago, INSIDE 2-min watermark) -> should be kept
+    # ------------------------------------------------------------
+    # Batch 2: test late events (1 min late vs 5 min late) and push watermark past session.end
+    # Event #8 at T + 5m pushes the 2-min watermark to T + 3m00s, which is > session.end (T + 2m30s)
+    # ------------------------------------------------------------
     one_min_late = now - timedelta(minutes=1)
-    print(f"6. Sending 1-min-late edit ({iso_utc(one_min_late)}) -> INSIDE 2-min watermark (should be kept)...")
+    print(f"6. Sending 1-min-late edit ({iso_utc(one_min_late)}) -> INSIDE watermark (T-1m > T-1m30s, should be KEPT)...")
     producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Late OK Page", value=make_edit(one_min_late, base_rev + 4, title="Late OK Page", bot=False, comment="translated from Spanish"))
 
-    # 7. Very late edit (5 min ago, OUTSIDE 2-min watermark) -> should be dropped
     five_min_late = now - timedelta(minutes=5)
-    print(f"7. Sending 5-min-late edit ({iso_utc(five_min_late)}) -> OUTSIDE 2-min watermark (should be dropped)...")
+    print(f"7. Sending 5-min-late edit ({iso_utc(five_min_late)}) -> OUTSIDE watermark (T-5m < T-1m30s, should be DROPPED)...")
     producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Too Late Page", value=make_edit(five_min_late, base_rev + 5, title="Too Late Page", bot=False))
 
-    # 8. Future nudge (+4 min) so the 2-min watermark closes the session window from #3 + #5
-    future_time = now + timedelta(minutes=4)
-    print(f"8. Sending +4-min edit ({iso_utc(future_time)}) to close the session window...")
+    future_time = now + timedelta(minutes=5)
+    print(f"8. Sending +5-min edit ({iso_utc(future_time)}) -> moves watermark to T+3m (> T+2m30s)...")
     producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Close Session Page", value=make_edit(future_time, base_rev + 6, title="Close Session Page", bot=False))
 
     producer.flush()
+    print("Waiting 15 seconds so Spark commits the new watermark (T + 3m)...")
+    time.sleep(15)
+
+    # ------------------------------------------------------------
+    # Batch 3: tiny follow-up event so Spark runs the post-watermark batch and emits the closed session
+    # ------------------------------------------------------------
+    nudge_time = now + timedelta(minutes=5, seconds=10)
+    print(f"9. Sending follow-up edit ({iso_utc(nudge_time)}) so append-mode session query emits the closed burst...")
+    producer.send(RAW_TOPIC, key="en.wikipedia.org|0|Close Session Page", value=make_edit(nudge_time, base_rev + 7, title="Close Session Page", bot=False))
+
+    producer.flush()
     producer.close()
-    print(f"\nDone! Sent test events to {RAW_TOPIC} on {KAFKA_SERVER}.")
-    print("Check Spark terminal output and output/invalid_events/, output/window_metrics/.")
+    print(f"\nDone! Sent 9 test events to {RAW_TOPIC} on {KAFKA_SERVER}.")
+    print("Check Spark terminal output and output/invalid_events/, output/window_metrics/latest_sessions.json.")
 
 
 if __name__ == "__main__":
