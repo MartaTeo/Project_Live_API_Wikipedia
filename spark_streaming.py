@@ -215,6 +215,23 @@ def save_sessions(batch_df, batch_id):
         json.dump(records, f, indent=2)
 
 
+def save_sliding(batch_df, batch_id):
+    if batch_df.isEmpty():
+        return
+
+    os.makedirs(WINDOW_DIR, exist_ok=True)
+
+    records = []
+    for line in batch_df.toJSON().collect():
+        records.append(json.loads(line))
+
+    latest_path = os.path.join(WINDOW_DIR, "latest_sliding.json")
+    with open(latest_path, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+
+    print(f"Sliding windows (batch {batch_id}): saved {len(records)} rows -> {latest_path}")
+
+
 def main():
     spark = (
         SparkSession.builder
@@ -352,13 +369,33 @@ def main():
         .start()
     )
 
+    # Query 5: 10-minute sliding window updated every 2 minutes (moving trend by bot flag)
+    sliding_df = (
+        valid_df
+        .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
+        .agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+        )
+    )
+
+    sliding_query = (
+        sliding_df.writeStream
+        .outputMode("update")
+        .trigger(processingTime="10 seconds")
+        .foreachBatch(save_sliding)
+        .option("checkpointLocation", "checkpoints/sliding")
+        .start()
+    )
+
     print("Spark streaming started. Waiting for English Wikipedia edits...")
     try:
         spark.streams.awaitAnyTermination()
     except KeyboardInterrupt:
         print("\nStopping Spark...")
     finally:
-        for q in (invalid_query, score_query, window_query, session_query):
+        for q in (invalid_query, score_query, window_query, session_query, sliding_query):
             if q.isActive:
                 q.stop()
         spark.stop()
