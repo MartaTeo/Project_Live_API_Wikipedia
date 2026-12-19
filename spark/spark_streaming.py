@@ -46,7 +46,8 @@ REPO_ROOT = os.path.dirname(current_dir)
 MODEL_PATH = os.getenv("MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector.joblib"))
 AI_THRESHOLD = float(os.getenv("AI_THRESHOLD", "0.5"))
 WATERMARK_MINUTES = 2
-REVISIONS_WATERMARK = os.getenv("REVISIONS_WATERMARK", "15 minutes")
+REVISIONS_WATERMARK_MINUTES = int(os.getenv("REVISIONS_WATERMARK_MINUTES", "15"))
+REVISIONS_WATERMARK = f"{REVISIONS_WATERMARK_MINUTES} minutes"
 MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "5000")
 
 OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
@@ -317,7 +318,7 @@ def save_invalid(batch_df, batch_id):
 
 
 def update_score_windows(all_scores):
-    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band)."""
+    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band, model_version)."""
     if len(all_scores) == 0:
         return
 
@@ -340,12 +341,14 @@ def update_score_windows(all_scores):
         win_start = win_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         win_end = win_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"))
+        ver = rec.get("model_version")
+        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"), ver)
         if key not in buckets:
             buckets[key] = {
                 "window": {"start": win_start, "end": win_end},
                 "bot": rec.get("bot"),
                 "size_band": rec.get("size_band"),
+                "model_version": ver,
                 "prose_count": 0,
                 "scored_count": 0,
                 "deletion_only_count": 0,
@@ -368,10 +371,11 @@ def update_score_windows(all_scores):
             b["delay_sum"] += float(rec["end_to_end_delay"])
             b["delay_count"] += 1
 
+    # Match the 15-minute revisions watermark so buckets stay "provisional" while delayed diffs can still arrive
     watermark_str = None
     if newest_event_ts is not None:
         newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
-        watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
+        watermark_dt = newest_dt - timedelta(minutes=REVISIONS_WATERMARK_MINUTES)
         watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     summary_rows = []
@@ -397,6 +401,7 @@ def update_score_windows(all_scores):
             "window": b["window"],
             "bot": b["bot"],
             "size_band": b["size_band"],
+            "model_version": b["model_version"],
             "prose_count": b["prose_count"],
             "scored_count": b["scored_count"],
             "deletion_only_count": b["deletion_only_count"],
@@ -408,7 +413,13 @@ def update_score_windows(all_scores):
         })
 
     summary_rows.sort(
-        key=lambda r: (r["window"]["start"], r["window"]["end"], str(r["bot"]), str(r["size_band"]))
+        key=lambda r: (
+            r["window"]["start"],
+            r["window"]["end"],
+            str(r["bot"]),
+            str(r["size_band"]),
+            str(r["model_version"]),
+        )
     )
     latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
     write_json_atomic(latest_score_win_path, summary_rows)
@@ -934,7 +945,7 @@ def main():
     valid_df = (
         checked_df
         .filter(col("error").isNull())
-        .withWatermark("event_ts", "2 minutes")
+        .withWatermark("event_ts", f"{WATERMARK_MINUTES} minutes")
         .dropDuplicatesWithinWatermark(["event_id"])
     )
 
