@@ -133,7 +133,8 @@ def run_revision_stream_once(spark, input_dir, ckpt_rev):
     rev_raw_df = spark.readStream.text(input_dir)
     rev_df = (
         spark_streaming.parse_revisions(rev_raw_df)
-        .withWatermark("event_ts", "2 minutes")
+        .filter(col("event_ts").isNotNull())
+        .withWatermark("event_ts", spark_streaming.REVISIONS_WATERMARK)
         .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
     )
 
@@ -335,6 +336,63 @@ def main():
             print("metrics_after_restart:", metrics_after_restart)
             print("final_metrics:", final_metrics)
             print("final_scores:", final_scores)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 3: 5-minute-late revision survives the 15-minute revision watermark
+        # ------------------------------------------------------------
+        print("\n=== Streaming Test 3: 5-min-late revision survives 15-min revision watermark ===")
+
+        late_rev_in = os.path.join(tmp_root, "late_rev_in")
+        late_ckpt_rev = os.path.join(tmp_root, "late_ckpt_rev")
+        spark_streaming.OUTPUT_DIR = os.path.join(tmp_root, "late_scored_edits")
+        spark_streaming.METRICS_FILE = os.path.join(tmp_root, "late_batch_metrics.jsonl")
+        spark_streaming.WINDOW_DIR = os.path.join(tmp_root, "late_window_metrics")
+
+        # Batch 1: revision at 14:10:00 UTC -> 15-min watermark moves to 13:55:00 UTC
+        write_batch_file(late_rev_in, "rev_a.jsonl", [
+            make_revision(
+                "lr-1", 1767276600, "Recent_Article", False, 8000, 8001,
+                "A fresh prose edit arrives first and sets the revision watermark.",
+            ),
+        ])
+        run_revision_stream_once(spark, late_rev_in, late_ckpt_rev)
+
+        # Batch 2: revision at 14:05:00 UTC (5 min late, simulating MediaWiki 120s backoff) -> MUST be kept!
+        write_batch_file(late_rev_in, "rev_b.jsonl", [
+            make_revision(
+                "lr-2", 1767276300, "Delayed_Article", True, 8001, 8002,
+                "A delayed revision arrives five minutes later and survives the 15-minute watermark.",
+            ),
+        ])
+        run_revision_stream_once(spark, late_rev_in, late_ckpt_rev)
+
+        late_scores = []
+        with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    late_scores.append(json.loads(line))
+
+        with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+            raw_json_text = f.read()
+
+        late_rev_ids = []
+        for s in late_scores:
+            late_rev_ids.append(s["new_revision"])
+
+        if (
+            len(late_scores) == 2
+            and 8001 in late_rev_ids
+            and 8002 in late_rev_ids
+            and "8–24" in raw_json_text
+            and "\\u2013" not in raw_json_text
+        ):
+            print("PASS: 5-min-late revision survived the 15-min revision watermark and JSON kept clean UTF-8 size_band")
+            passed += 1
+        else:
+            print("FAIL: 15-min revision watermark or UTF-8 JSON check failed")
+            print("late_scores:", late_scores)
+            print("raw_json_text:", raw_json_text)
             failed += 1
 
         print(f"\nDone: {passed} passed, {failed} failed.")

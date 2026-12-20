@@ -224,13 +224,19 @@ def format_utc(dt):
 
 def write_json_atomic(path, data):
     # Write to a .tmp file first, then swap into place so Streamlit never reads a half-written file
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+        json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp_path, path)
 
 
 def write_jsonl_atomic(path, items):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         for item in items:
@@ -673,24 +679,23 @@ def score_revisions(batch_df, batch_id):
     # Save scored edits:
     # 1. Per-batch snapshot (batch_<id>.jsonl)
     # 2. Deduplicated master file (scores.jsonl) upserted by score_key so replay/restart never inflates counts
-    # 3. 5-minute event-time score windows (window_metrics/latest_score_windows.json) by bot and size_band
+    # 3. 5-minute event-time score windows (window_metrics/latest_score_windows.json) by bot, size_band, and model_version
     new_scores = 0
     duplicate_scores = 0
-    total_stored = 0
+    scores_file = os.path.join(OUTPUT_DIR, "scores.jsonl")
+    scores_by_key = {}
+    if os.path.exists(scores_file):
+        with open(scores_file, "r", encoding="utf-8") as sf:
+            for line in sf:
+                line = line.strip()
+                if not line:
+                    continue
+                old_score = json.loads(line)
+                scores_by_key[old_score["score_key"]] = old_score
+
     if len(results) > 0:
         out_file = os.path.join(OUTPUT_DIR, f"batch_{batch_id}.jsonl")
         write_jsonl_atomic(out_file, results)
-
-        scores_file = os.path.join(OUTPUT_DIR, "scores.jsonl")
-        scores_by_key = {}
-        if os.path.exists(scores_file):
-            with open(scores_file, "r", encoding="utf-8") as sf:
-                for line in sf:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    old_score = json.loads(line)
-                    scores_by_key[old_score["score_key"]] = old_score
 
         for item in results:
             if item["score_key"] in scores_by_key:
@@ -702,8 +707,9 @@ def score_revisions(batch_df, batch_id):
         all_scores = list(scores_by_key.values())
         all_scores.sort(key=lambda r: (r["event_ts"] or "", r["score_key"]))
         write_jsonl_atomic(scores_file, all_scores)
-        total_stored = len(all_scores)
         update_score_windows(all_scores)
+
+    total_stored = len(scores_by_key)
 
     print(
         f"Revisions batch {batch_id}: tried={attempted}, fetched={fetched}, usable={usable} "
@@ -928,6 +934,7 @@ def main():
         .config("spark.jars.packages", KAFKA_PACKAGE)
         .config("spark.sql.shuffle.partitions", "4")
         .config("spark.sql.session.timeZone", "UTC")
+        # Disable Spark 4 ANSI mode so bad date strings cast to NULL (routed to DLQ) instead of crashing the stream
         .config("spark.sql.ansi.enabled", "false")
         .getOrCreate()
     )
@@ -967,6 +974,8 @@ def main():
         .start()
     )
 
+    # Each stateful window query (tumbling, session, sliding) keeps its own checkpoint
+    # and state store, as required by Spark Structured Streaming.
     # Query 2: 5-minute tumbling windows by bot flag
     windows_df = (
         valid_df
