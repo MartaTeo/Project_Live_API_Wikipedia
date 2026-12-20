@@ -49,6 +49,7 @@ WATERMARK_MINUTES = 2
 REVISIONS_WATERMARK_MINUTES = int(os.getenv("REVISIONS_WATERMARK_MINUTES", "15"))
 REVISIONS_WATERMARK = f"{REVISIONS_WATERMARK_MINUTES} minutes"
 MAX_OFFSETS_PER_TRIGGER = os.getenv("MAX_OFFSETS_PER_TRIGGER", "5000")
+MAX_UNIX_TIMESTAMP = 4102444800  # 2100-01-01 UTC (blocks millisecond or corrupt timestamps)
 
 OUTPUT_DIR = os.path.join(OUTPUT_BASE, "scored_edits")
 INVALID_DIR = os.path.join(OUTPUT_BASE, "invalid_events")
@@ -117,8 +118,11 @@ def parse_raw_events(raw_df):
         .otherwise(hash_id),
     )
 
-    # Step 3: Build event_ts from positive Unix seconds (matching kafka/pipeline.py), fallback to meta.dt
-    unix_ts = when(col("raw_timestamp") > 0, timestamp_seconds(col("raw_timestamp")))
+    # Step 3: Build event_ts from valid Unix seconds (0 < ts < year 2100), fallback to meta.dt
+    unix_ts = when(
+        (col("raw_timestamp") > 0) & (col("raw_timestamp") < MAX_UNIX_TIMESTAMP),
+        timestamp_seconds(col("raw_timestamp")),
+    )
     parsed_df = parsed_df.withColumn(
         "event_ts",
         coalesce(unix_ts, col("meta_dt").cast("timestamp")),
@@ -176,12 +180,17 @@ def parse_revisions(rev_raw_df):
     """Parse pre-fetched diff messages from Marta's revisions topic and normalize titles."""
     json_df = rev_raw_df.select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
 
+    rev_unix_ts = when(
+        (col("r.timestamp") > 0) & (col("r.timestamp") < MAX_UNIX_TIMESTAMP),
+        timestamp_seconds(col("r.timestamp")),
+    )
+
     revisions_df = json_df.select(
         col("r.source").alias("source"),
         col("r.event_id").alias("event_id"),
         col("r.server_name").alias("server_name"),
         col("r.title").alias("raw_title"),
-        when(col("r.timestamp") > 0, timestamp_seconds(col("r.timestamp"))).alias("event_ts"),
+        coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp")).alias("event_ts"),
         col("r.bot").alias("bot"),
         col("r.old_revision").alias("old_revision"),
         col("r.new_revision").alias("new_revision"),
@@ -1038,6 +1047,7 @@ def main():
 
     revisions_df = (
         parse_revisions(rev_kafka_df)
+        .filter(col("event_ts").isNotNull())
         .withWatermark("event_ts", REVISIONS_WATERMARK)
         .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
     )

@@ -1362,6 +1362,90 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
+        # TEST 15: Millisecond / overflow timestamps and revision processed_at fallback
+        # ------------------------------------------------------------
+        print("\n=== Test 15: Overflow timestamps and revision processed_at fallback ===")
+
+        ms_raw_with_meta = json.dumps({
+            "meta": {"id": "ms-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 901,
+            "timestamp": 1767276120000,  # milliseconds instead of seconds!
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "MS Timestamp Page",
+            "revision": {"old": 10, "new": 11},
+        })
+        overflow_raw_no_meta = json.dumps({
+            "meta": {"id": "ovf-1", "dt": None},
+            "id": 902,
+            "timestamp": 99999999999999,  # would overflow timestamp_seconds without upper bound
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Overflow Timestamp Page",
+            "revision": {"old": 10, "new": 11},
+        })
+
+        ts_raw_df = spark.createDataFrame(
+            [(ms_raw_with_meta,), (overflow_raw_no_meta,)],
+            ["raw_value"],
+        )
+        ts_raw_rows = spark_streaming.validate_raw_events(
+            spark_streaming.parse_raw_events(ts_raw_df)
+        ).collect()
+
+        rev_ms_with_processed = json.dumps({
+            "schema_version": 1,
+            "source": "live",
+            "event_id": "rev-ms-1",
+            "server_name": "en.wikipedia.org",
+            "title": "MS_Rev_Page",
+            "namespace": 0,
+            "timestamp": 1767276120000,
+            "processed_at": "2026-01-01T14:05:00+00:00",
+            "bot": False,
+            "old_revision": 200,
+            "new_revision": 201,
+            "status": "fetched",
+        })
+        rev_overflow_no_processed = json.dumps({
+            "schema_version": 1,
+            "source": "live",
+            "event_id": "rev-ovf-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Overflow_Rev_Page",
+            "namespace": 0,
+            "timestamp": 99999999999999,
+            "processed_at": None,
+            "bot": True,
+            "old_revision": 201,
+            "new_revision": 202,
+            "status": "fetched",
+        })
+        ts_rev_rows = spark_streaming.parse_revisions(
+            spark.createDataFrame([(rev_ms_with_processed,), (rev_overflow_no_processed,)], ["value"])
+        ).collect()
+
+        if (
+            ts_raw_rows[0]["error"] is None
+            and spark_streaming.format_utc(ts_raw_rows[0]["event_ts"]) == "2026-01-01T14:02:00Z"
+            and ts_raw_rows[1]["error"] == "missing or invalid timestamp/revision"
+            and ts_raw_rows[1]["event_ts"] is None
+            and spark_streaming.format_utc(ts_rev_rows[0]["event_ts"]) == "2026-01-01T14:05:00Z"
+            and ts_rev_rows[1]["event_ts"] is None
+        ):
+            print("PASS: millisecond and overflow timestamps did not crash Spark, and processed_at fallback worked")
+            passed += 1
+        else:
+            print("FAIL: Test 15 timestamp overflow/fallback check failed")
+            print("ts_raw_rows:", ts_raw_rows)
+            print("ts_rev_rows:", ts_rev_rows)
+            failed += 1
+
+        # ------------------------------------------------------------
         # Final summary
         # ------------------------------------------------------------
         print(f"\nDone: {passed} passed, {failed} failed.")
