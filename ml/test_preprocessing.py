@@ -1,7 +1,7 @@
 """
 Simple offline test script for ml/preprocessing.py.
 Checks MediaWiki markup cleaning, clean-prose passthrough, size bands,
-and before/after diff feature extraction step by step.
+before/after diff features, and wikitext edge cases step by step.
 
 Run from the repo root:
     python3 ml/test_preprocessing.py
@@ -14,7 +14,13 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
-from preprocessing import clean_wikitext, count_prose_words, count_sentences, extract_diff_features, get_size_band
+from preprocessing import (
+    clean_wikitext,
+    count_prose_words,
+    count_sentences,
+    extract_diff_features,
+    get_size_band,
+)
 
 
 def main():
@@ -131,6 +137,7 @@ def main():
         and feats["is_zero_change"] is False
         and 0.0 < feats["word_jaccard"] < 1.0
         and 0.0 < feats["sequence_similarity"] < 1.0
+        and feats["log_length_ratio"] > 0.0
     ):
         print("PASS: diff features matched exact word counts, sentence delta, size band, and overlap")
         passed += 1
@@ -160,6 +167,115 @@ def main():
     else:
         print("FAIL: zero-change detection failed")
         print("zero_feats:", zero_feats)
+        failed += 1
+
+    # ------------------------------------------------------------
+    # TEST 6: Multiline refs/comments and unclosed <ref> lines
+    # ------------------------------------------------------------
+    print("\n=== Test 6: Multiline refs/comments and unclosed ref guard ===")
+
+    multiline_wiki = (
+        "He won the regional cycling championship in southern France during the summer.<ref name=\"nyt\">\n"
+        "Smith, John (1999). New York Times archive citation details here.\n"
+        "Retrieved 2025-01-01.\n"
+        "</ref>\n"
+        "<!-- Start of hidden editor comment\n"
+        "Middle hidden line that has plenty of words and must never appear\n"
+        "End of hidden comment -->\n"
+        "<ref name=\"unclosed\">Author (2020). Unclosed citation line with many words that must be skipped.\n"
+        "Trailing orphan citation text with many words that ends in a closing tag.</ref>\n"
+    )
+    cleaned_multi = clean_wikitext(multiline_wiki)
+    print("Cleaned multiline:", repr(cleaned_multi))
+
+    if (
+        cleaned_multi == "He won the regional cycling championship in southern France during the summer."
+        and "New York Times" not in cleaned_multi
+        and "Middle hidden line" not in cleaned_multi
+        and "Unclosed citation" not in cleaned_multi
+        and "Trailing orphan" not in cleaned_multi
+    ):
+        print("PASS: multiline refs/comments stripped and unclosed <ref> lines skipped cleanly")
+        passed += 1
+    else:
+        print("FAIL: multiline or unclosed ref/comment leaked into prose")
+        failed += 1
+
+    # ------------------------------------------------------------
+    # TEST 7: HTML-with-URL, math < >, inline File/Category, multi-pipe, possessive italics
+    # ------------------------------------------------------------
+    print("\n=== Test 7: HTML-with-URL, math, inline File/Category, and possessives ===")
+
+    html_url_line = (
+        'The lake <a href="https://example.org">lies below the northern village</a> '
+        "and freezes completely every winter."
+    )
+    math_line = "When temperature x < 5 and wind speed y > 3 the surface freezes quickly."
+    bare_url_line = "The report [https://example.org] describes several alpine lakes across the northern valley."
+    inline_file_line = (
+        "[[File:Lake.jpg|thumb|View of [[Fixture Lake]]]] "
+        "Fixture Lake sits in a [[Target|First|mountain valley]] near the village.[[Category:Lakes]]"
+    )
+    possessive_line = "According to ''The Times'''s report, the alpine village grew steadily during the winter."
+
+    out_html = clean_wikitext(html_url_line)
+    out_math = clean_wikitext(math_line)
+    out_bare = clean_wikitext(bare_url_line)
+    out_file = clean_wikitext(inline_file_line)
+    out_poss = clean_wikitext(possessive_line)
+
+    print("  HTML+URL  :", out_html)
+    print("  Math      :", out_math)
+    print("  Bare URL  :", out_bare)
+    print("  InlineFile:", out_file)
+    print("  Possessive:", out_poss)
+
+    if (
+        out_html == "The lake lies below the northern village and freezes completely every winter."
+        and "x < 5 and wind speed y > 3" in out_math
+        and "[" not in out_bare
+        and "describes several alpine lakes" in out_bare
+        and out_file == "Fixture Lake sits in a mountain valley near the village."
+        and "The Times's report" in out_poss
+    ):
+        print("PASS: HTML-with-URL, math inequalities, bare URLs, inline files/categories, and possessives handled cleanly")
+        passed += 1
+    else:
+        print("FAIL: one or more wikitext edge cases failed")
+        failed += 1
+
+    # ------------------------------------------------------------
+    # TEST 8: Bounded length_ratio and symmetric log_length_ratio
+    # ------------------------------------------------------------
+    print("\n=== Test 8: Bounded length_ratio and symmetric log_length_ratio ===")
+
+    fifty_words = " ".join(["lake"] * 50)
+    add_feats = extract_diff_features("", fifty_words, clean_input=False)
+    del_feats = extract_diff_features(fifty_words, "", clean_input=False)
+    empty_feats = extract_diff_features("", "", clean_input=False)
+
+    print(
+        f"  pure add : length_ratio={add_feats['length_ratio']}, log_length_ratio={add_feats['log_length_ratio']}"
+    )
+    print(
+        f"  pure del : length_ratio={del_feats['length_ratio']}, log_length_ratio={del_feats['log_length_ratio']}"
+    )
+    print(
+        f"  both empty: length_ratio={empty_feats['length_ratio']}, log_length_ratio={empty_feats['log_length_ratio']}"
+    )
+
+    if (
+        add_feats["length_ratio"] == 10.0
+        and del_feats["length_ratio"] < 0.1
+        and empty_feats["length_ratio"] == 1.0
+        and empty_feats["log_length_ratio"] == 0.0
+        and add_feats["log_length_ratio"] == -del_feats["log_length_ratio"]
+        and add_feats["log_length_ratio"] > 0.0
+    ):
+        print("PASS: length_ratio is capped cleanly and log_length_ratio is exact symmetric around 0.0")
+        passed += 1
+    else:
+        print("FAIL: length_ratio or log_length_ratio bounds failed")
         failed += 1
 
     print(f"\nDone: {passed} passed, {failed} failed.")

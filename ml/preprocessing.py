@@ -1,12 +1,14 @@
 """
 Shared text cleaning and diff feature helpers for The Edit Between.
 
-Reuses Marta's MediaWiki markup rules from pilot_diff.py so live Wikipedia diffs
-from Kafka are cleaned into plain prose before scoring with models trained on
-clean datasets (GEN, MixSet, WETBench).
+Follows Marta's MediaWiki markup rules from pilot_diff.py (with extra guards for
+multiline refs/comments, HTML-with-URL tags, inline files/categories, and bounded
+diff ratios) so live Wikipedia diffs from Kafka are cleaned into plain prose before
+scoring with models trained on clean datasets (GEN, MixSet, WETBench).
 """
 
 import difflib
+import math
 import re
 
 # Match Marta's word token regex and size bands from pilot_diff.py
@@ -61,8 +63,13 @@ def clean_wikitext(raw_text, min_words_per_line=8):
     if not raw_text:
         return ""
 
+    # Strip complete multiline HTML comments and <ref>...</ref> blocks before splitting lines
+    text = re.sub(r"<!--.*?-->", " ", raw_text, flags=re.DOTALL)
+    text = re.sub(r"<ref\b[^>]*>.*?</ref\s*>", " ", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<ref\b[^>]*/>", " ", text, flags=re.IGNORECASE)
+
     clean_lines = []
-    for raw_line in raw_text.splitlines():
+    for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
@@ -71,14 +78,10 @@ def clean_wikitext(raw_text, min_words_per_line=8):
         if line.startswith(("=", "|", "!", "{", "}", "*", "#", ";", ":")):
             continue
 
-        # Skip Category / File / Image links
-        if "[[" in line and re.search(r"\[\[\s*(Category|File|Image):", line, re.IGNORECASE):
+        # Skip broken lines with unclosed <ref> / </ref> or HTML comments BEFORE stripping HTML tags
+        lower_line = line.lower()
+        if "<ref" in lower_line or "</ref" in lower_line or "<!--" in line or "-->" in line:
             continue
-
-        # Remove HTML comments and <ref> tags
-        line = re.sub(r"<!--.*?-->", " ", line)
-        line = re.sub(r"<ref\b[^>]*>.*?</ref\s*>", " ", line, flags=re.IGNORECASE)
-        line = re.sub(r"<ref\b[^>]*/>", " ", line, flags=re.IGNORECASE)
 
         # Remove inline {{templates}} (up to 3 passes for simple nested templates)
         for _ in range(3):
@@ -87,31 +90,56 @@ def clean_wikitext(raw_text, min_words_per_line=8):
                 break
             line = updated
 
-        # Replace [[Target|Display]] -> Display, and [[Page]] -> Page
-        line = re.sub(r"\[\[(?:[^\]|]+\|)?([^\]|]+)\]\]", r"\1", line)
-
-        # Replace [https://... label] -> label, then drop bare URLs and HTML tags
-        line = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", line)
-        line = re.sub(r"https?://\S+", " ", line)
-        line = re.sub(r"<[^>]+>", " ", line)
-
-        # Remove wiki bold/italic markers (''' and '')
-        line = line.replace("'''", "").replace("''", "")
-
-        # Skip broken lines with unclosed template or ref tags (matches pilot_diff.py)
-        if "{{" in line or "}}" in line or "<ref" in line.lower() or "</ref" in line.lower():
+        # Skip broken lines with unclosed {{ or }} template markers
+        if "{{" in line or "}}" in line:
             continue
 
-        # Collapse repeated spaces and keep only lines with enough prose words
-        line = " ".join(line.split())
+        # Replace normal [[Target|Display]] and multi-pipe [[A|B|Display]] first,
+        # then remove [[Category:...]], [[File:...]], and [[Image:...]] tags cleanly
+        # without discarding surrounding prose on the same line
+        for _ in range(2):
+            line = re.sub(
+                r"\[\[(?!(?:Category|File|Image)\s*:)(?:[^\[\]|]+\|)*([^\[\]|]+)\]\]",
+                r"\1",
+                line,
+                flags=re.IGNORECASE,
+            )
+            line = re.sub(
+                r"\[\[\s*(?:Category|File|Image):[^\[\]]*\]\]",
+                " ",
+                line,
+                flags=re.IGNORECASE,
+            )
+
+        # Strip HTML tags BEFORE bare URLs so href="https://..." does not swallow text;
+        # require a tag letter after < or </ so math inequalities (x < 5 ... y > 3) survive
+        line = re.sub(r"</?[a-zA-Z][^>]*>", " ", line)
+
+        # Replace [https://... label] -> label, then remove bare [https://...] and raw URLs
+        line = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", line)
+        line = re.sub(r"\[https?://[^\]]+\]", " ", line)
+        line = re.sub(r"https?://\S+", " ", line)
+
+        # Remove wiki bold/italic markers while preserving italic possessives (''The Times'''s)
+        line = line.replace("'''''", "")
+        line = re.sub(r"'''(?=s\b)", "'", line)
+        line = line.replace("'''", "").replace("''", "")
+
+        # Normalize punctuation and spaces before checking the minimum word threshold
+        line = normalize_prose(line)
         if count_prose_words(line) >= min_words_per_line:
             clean_lines.append(line)
 
-    return normalize_prose(" ".join(clean_lines))
+    return " ".join(clean_lines)
 
 
 def extract_diff_features(before_text, after_text, clean_input=True, min_words_per_line=1):
-    """Compute simple before-vs-after revision features for diff modeling and drift checks."""
+    """Compute simple before-vs-after revision features for diff modeling and drift checks.
+
+    Uses min_words_per_line=1 by default so short single-sentence revisions (e.g. WETBench
+    or short live diff lines) are not dropped; pass min_words_per_line=8 to mirror
+    pilot_diff.py's conservative per-line filter.
+    """
     if clean_input:
         before_clean = clean_wikitext(before_text, min_words_per_line=min_words_per_line)
         after_clean = clean_wikitext(after_text, min_words_per_line=min_words_per_line)
@@ -126,10 +154,14 @@ def extract_diff_features(before_text, after_text, clean_input=True, min_words_p
     after_words = len(after_tokens)
     word_delta = after_words - before_words
 
-    if before_words > 0:
-        length_ratio = round(after_words / before_words, 4)
+    # Smoothed, capped length_ratio + symmetric log_length_ratio so pure additions
+    # (before_words == 0) never produce unbounded numeric outliers in linear models
+    if before_words == 0 and after_words == 0:
+        length_ratio = 1.0
     else:
-        length_ratio = float(after_words)
+        raw_ratio = (after_words + 1) / (before_words + 1)
+        length_ratio = round(min(raw_ratio, 10.0), 4)
+    log_length_ratio = round(math.log1p(after_words) - math.log1p(before_words), 4)
 
     before_chars = len(before_clean)
     after_chars = len(after_clean)
@@ -173,6 +205,7 @@ def extract_diff_features(before_text, after_text, clean_input=True, min_words_p
         "after_words": after_words,
         "word_delta": word_delta,
         "length_ratio": length_ratio,
+        "log_length_ratio": log_length_ratio,
         "before_chars": before_chars,
         "after_chars": after_chars,
         "char_delta": char_delta,
