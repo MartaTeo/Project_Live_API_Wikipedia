@@ -73,18 +73,22 @@ services:
 
   spark:
     image: apache/spark:3.5.3
+    profiles: [spark-cluster]
     depends_on:
       kafka:
         condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
     ports:
-      - "8080:8080" # Spark Master UI
-      - "7077:7077" # Spark Master
+      - "127.0.0.1:8080:8080" # Spark Master UI
+      - "127.0.0.1:7077:7077" # Spark Master
     volumes:
       - ./:/app
 
   spark-worker:
     image: apache/spark:3.5.3
+    profiles: [spark-cluster]
     depends_on:
       - spark
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark:7077
