@@ -1,0 +1,866 @@
+{
+  "model_version": "tfidf-v1",
+  "trained_at_utc": "2026-12-20T13:40:43Z",
+  "random_seed": 42,
+  "pipeline_config": {
+    "vectorizer": "TfidfVectorizer(ngram_range=(1, 2), min_df=3, max_features=30000, sublinear_tf=True)",
+    "classifier": "LogisticRegression(max_iter=1000, C=3.0, class_weight='balanced')",
+    "selected_c": 3.0,
+    "vocab_size": 30000
+  },
+  "frozen_threshold": 0.36,
+  "threshold_selection_rule": "Maximize validation F1 subject to validation FPR <= 0.10",
+  "dataset_cleaning": {
+    "human_total": 1000,
+    "human_footers_stripped": 983,
+    "ai_edited_total_raw": 54684,
+    "ai_edited_cot_stripped": 18063,
+    "ai_edited_truncated_cot_dropped": 165,
+    "ai_edited_footers_stripped": 7540,
+    "ai_edited_kept": 54518,
+    "ai_generated_total_raw": 7924,
+    "ai_generated_cot_stripped": 0,
+    "ai_generated_truncated_cot_dropped": 143,
+    "ai_generated_kept": 7781
+  },
+  "splits": {
+    "strategy": "Group-aware 70/15/15 split by prompt_id (stratified across paired and human-only prompt_ids)",
+    "disjoint_prompt_ids": true,
+    "train_prompt_ids": 700,
+    "val_prompt_ids": 150,
+    "test_prompt_ids": 150,
+    "train_rows": {
+      "human": 700,
+      "ai_edited": 1233
+    },
+    "val_rows": {
+      "human": 150,
+      "ai_edited": 261
+    },
+    "test_rows": {
+      "human": 150,
+      "ai_edited": 270
+    }
+  },
+  "gen_validation": {
+    "n_total": 411,
+    "n_human": 150,
+    "n_ai": 261,
+    "tp": 198,
+    "fp": 14,
+    "tn": 136,
+    "fn": 63,
+    "precision": 0.934,
+    "recall": 0.7586,
+    "f1": 0.8372,
+    "fpr": 0.0933,
+    "roc_auc": 0.9344
+  },
+  "gen_test": {
+    "overall": {
+      "n_total": 420,
+      "n_human": 150,
+      "n_ai": 270,
+      "tp": 192,
+      "fp": 11,
+      "tn": 139,
+      "fn": 78,
+      "precision": 0.9458,
+      "recall": 0.7111,
+      "f1": 0.8118,
+      "fpr": 0.0733,
+      "roc_auc": 0.9142
+    },
+    "by_target_ratio": {
+      "30": {
+        "count": 90,
+        "flagged": 57,
+        "recall": 0.6333,
+        "avg_score": 0.4474
+      },
+      "50": {
+        "count": 90,
+        "flagged": 70,
+        "recall": 0.7778,
+        "avg_score": 0.4888
+      },
+      "70": {
+        "count": 90,
+        "flagged": 65,
+        "recall": 0.7222,
+        "avg_score": 0.5224
+      }
+    },
+    "by_edit_ratio_bin": {
+      "0-20%": {
+        "count": 3,
+        "flagged": 2,
+        "recall": 0.6667,
+        "avg_score": 0.3016
+      },
+      "20-40%": {
+        "count": 19,
+        "flagged": 13,
+        "recall": 0.6842,
+        "avg_score": 0.4433
+      },
+      "40-60%": {
+        "count": 80,
+        "flagged": 53,
+        "recall": 0.6625,
+        "avg_score": 0.4518
+      },
+      "60-80%": {
+        "count": 163,
+        "flagged": 120,
+        "recall": 0.7362,
+        "avg_score": 0.5121
+      },
+      "80-100%": {
+        "count": 5,
+        "flagged": 4,
+        "recall": 0.8,
+        "avg_score": 0.4655
+      }
+    },
+    "by_size_band": {
+      "25–74": {
+        "count": 10,
+        "flagged": 3,
+        "recall": 0.3,
+        "avg_score": 0.2753
+      },
+      "75+": {
+        "count": 257,
+        "flagged": 186,
+        "recall": 0.7237,
+        "avg_score": 0.4948
+      },
+      "8–24": {
+        "count": 2,
+        "flagged": 2,
+        "recall": 1.0,
+        "avg_score": 0.4943
+      },
+      "<8": {
+        "count": 1,
+        "flagged": 1,
+        "recall": 1.0,
+        "avg_score": 0.3656
+      }
+    },
+    "by_edit_category": {
+      "adding_detail": {
+        "count": 54,
+        "flagged": 39,
+        "recall": 0.7222,
+        "avg_score": 0.5112
+      },
+      "clarity_and_precision": {
+        "count": 36,
+        "flagged": 32,
+        "recall": 0.8889,
+        "avg_score": 0.5864
+      },
+      "concision": {
+        "count": 46,
+        "flagged": 33,
+        "recall": 0.7174,
+        "avg_score": 0.4739
+      },
+      "fluency_and_flow": {
+        "count": 33,
+        "flagged": 25,
+        "recall": 0.7576,
+        "avg_score": 0.5353
+      },
+      "grammar_and_mechanics": {
+        "count": 12,
+        "flagged": 6,
+        "recall": 0.5,
+        "avg_score": 0.3376
+      },
+      "paraphrasing": {
+        "count": 18,
+        "flagged": 12,
+        "recall": 0.6667,
+        "avg_score": 0.4202
+      },
+      "structure_and_organization": {
+        "count": 20,
+        "flagged": 15,
+        "recall": 0.75,
+        "avg_score": 0.4998
+      },
+      "tone_and_style": {
+        "count": 51,
+        "flagged": 30,
+        "recall": 0.5882,
+        "avg_score": 0.4214
+      }
+    },
+    "by_model": {
+      "gpt-oss-120B": {
+        "count": 90,
+        "flagged": 53,
+        "recall": 0.5889,
+        "avg_score": 0.4277
+      },
+      "llama3.3-70B": {
+        "count": 90,
+        "flagged": 68,
+        "recall": 0.7556,
+        "avg_score": 0.5017
+      },
+      "qwen2.5-72B": {
+        "count": 90,
+        "flagged": 71,
+        "recall": 0.7889,
+        "avg_score": 0.5292
+      }
+    },
+    "all_heldout_ai_edited": {
+      "count": 8352,
+      "flagged": 5867,
+      "recall": 0.7025,
+      "avg_score": 0.4928,
+      "by_target_ratio": {
+        "30": {
+          "count": 2782,
+          "flagged": 1807,
+          "recall": 0.6495,
+          "avg_score": 0.4563
+        },
+        "50": {
+          "count": 2785,
+          "flagged": 1950,
+          "recall": 0.7002,
+          "avg_score": 0.4846
+        },
+        "70": {
+          "count": 2785,
+          "flagged": 2110,
+          "recall": 0.7576,
+          "avg_score": 0.5374
+        }
+      },
+      "by_edit_ratio_bin": {
+        "0-20%": {
+          "count": 83,
+          "flagged": 15,
+          "recall": 0.1807,
+          "avg_score": 0.2644
+        },
+        "20-40%": {
+          "count": 542,
+          "flagged": 280,
+          "recall": 0.5166,
+          "avg_score": 0.3967
+        },
+        "40-60%": {
+          "count": 2961,
+          "flagged": 1926,
+          "recall": 0.6505,
+          "avg_score": 0.4573
+        },
+        "60-80%": {
+          "count": 4670,
+          "flagged": 3569,
+          "recall": 0.7642,
+          "avg_score": 0.5294
+        },
+        "80-100%": {
+          "count": 96,
+          "flagged": 77,
+          "recall": 0.8021,
+          "avg_score": 0.5436
+        }
+      },
+      "by_edit_category": {
+        "adding_detail": {
+          "count": 1620,
+          "flagged": 1290,
+          "recall": 0.7963,
+          "avg_score": 0.5643
+        },
+        "clarity_and_precision": {
+          "count": 1080,
+          "flagged": 868,
+          "recall": 0.8037,
+          "avg_score": 0.5592
+        },
+        "concision": {
+          "count": 1350,
+          "flagged": 919,
+          "recall": 0.6807,
+          "avg_score": 0.4628
+        },
+        "fluency_and_flow": {
+          "count": 1080,
+          "flagged": 717,
+          "recall": 0.6639,
+          "avg_score": 0.4789
+        },
+        "grammar_and_mechanics": {
+          "count": 253,
+          "flagged": 61,
+          "recall": 0.2411,
+          "avg_score": 0.2747
+        },
+        "paraphrasing": {
+          "count": 809,
+          "flagged": 493,
+          "recall": 0.6094,
+          "avg_score": 0.4245
+        },
+        "structure_and_organization": {
+          "count": 540,
+          "flagged": 432,
+          "recall": 0.8,
+          "avg_score": 0.5296
+        },
+        "tone_and_style": {
+          "count": 1620,
+          "flagged": 1087,
+          "recall": 0.671,
+          "avg_score": 0.4671
+        }
+      },
+      "by_model": {
+        "gpt-oss-120B": {
+          "count": 2772,
+          "flagged": 1667,
+          "recall": 0.6014,
+          "avg_score": 0.425
+        },
+        "llama3.3-70B": {
+          "count": 2790,
+          "flagged": 2177,
+          "recall": 0.7803,
+          "avg_score": 0.5469
+        },
+        "qwen2.5-72B": {
+          "count": 2790,
+          "flagged": 2023,
+          "recall": 0.7251,
+          "avg_score": 0.506
+        }
+      }
+    },
+    "ai_generated_comparison": {
+      "count": 1173,
+      "flagged": 1096,
+      "recall": 0.9344,
+      "avg_score": 0.656,
+      "roc_auc_vs_test_human": 0.9815
+    }
+  },
+  "mixset_transfer": {
+    "corpus_note": "MixSet contains non-Wikipedia genres (blogs, emails, game reviews, news, paper abstracts, speeches, and QA LLM outputs). Because the model was trained only on Wikipedia passages, genre shift raises baseline scores on non-encyclopedic human text; differences cannot be attributed to human revision alone.",
+    "pure_human_hwt": {
+      "count": 300,
+      "flagged": 173,
+      "fpr": 0.5767,
+      "avg_score": 0.3934,
+      "by_genre": {
+        "blog": {
+          "count": 52,
+          "flagged": 20,
+          "fpr": 0.3846,
+          "avg_score": 0.3369
+        },
+        "email_content": {
+          "count": 43,
+          "flagged": 24,
+          "fpr": 0.5581,
+          "avg_score": 0.3931
+        },
+        "game_review": {
+          "count": 51,
+          "flagged": 27,
+          "fpr": 0.5294,
+          "avg_score": 0.3874
+        },
+        "news": {
+          "count": 51,
+          "flagged": 24,
+          "fpr": 0.4706,
+          "avg_score": 0.3676
+        },
+        "paper_abstract": {
+          "count": 51,
+          "flagged": 39,
+          "fpr": 0.7647,
+          "avg_score": 0.4538
+        },
+        "speech": {
+          "count": 52,
+          "flagged": 39,
+          "fpr": 0.75,
+          "avg_score": 0.4218
+        }
+      }
+    },
+    "direct_ai_rewrites": {
+      "count": 2400,
+      "flagged": 2226,
+      "recall": 0.9275,
+      "avg_score": 0.5622,
+      "roc_auc_vs_mixset_hwt": 0.8201,
+      "by_category": {
+        "2llama_complete": {
+          "count": 300,
+          "flagged": 265,
+          "recall": 0.8833,
+          "avg_score": 0.5314
+        },
+        "2llama_polish_sentence": {
+          "count": 300,
+          "flagged": 285,
+          "recall": 0.95,
+          "avg_score": 0.5771
+        },
+        "2llama_polish_token": {
+          "count": 300,
+          "flagged": 284,
+          "recall": 0.9467,
+          "avg_score": 0.5497
+        },
+        "2llama_rewrite": {
+          "count": 300,
+          "flagged": 291,
+          "recall": 0.97,
+          "avg_score": 0.6088
+        },
+        "gpt4_complete": {
+          "count": 300,
+          "flagged": 293,
+          "recall": 0.9767,
+          "avg_score": 0.6128
+        },
+        "gpt4_polish_sentence": {
+          "count": 300,
+          "flagged": 287,
+          "recall": 0.9567,
+          "avg_score": 0.5637
+        },
+        "gpt4_polish_token": {
+          "count": 300,
+          "flagged": 231,
+          "recall": 0.77,
+          "avg_score": 0.456
+        },
+        "gpt4_rewrite": {
+          "count": 300,
+          "flagged": 290,
+          "recall": 0.9667,
+          "avg_score": 0.5983
+        }
+      }
+    },
+    "pure_mgt_before_human_revision": {
+      "count": 257,
+      "flagged": 155,
+      "recall": 0.6031,
+      "avg_score": 0.429,
+      "genres": [
+        "NarrativeQA_LLMs",
+        "SQuAD1_LLMs",
+        "TruthfulQA_LLMs"
+      ]
+    },
+    "human_revised_ai": {
+      "count": 600,
+      "flagged": 402,
+      "recall": 0.67,
+      "avg_score": 0.4467,
+      "roc_auc_vs_mixset_hwt": 0.601,
+      "changed_only_count": 564,
+      "changed_only_flagged": 378,
+      "changed_only_recall": 0.6702,
+      "by_category": {
+        "MGT_polish_sentence": {
+          "count": 300,
+          "flagged": 202,
+          "recall": 0.6733,
+          "avg_score": 0.4489
+        },
+        "MGT_polish_token": {
+          "count": 300,
+          "flagged": 200,
+          "recall": 0.6667,
+          "avg_score": 0.4446
+        }
+      },
+      "lowest_scoring_examples": [
+        {
+          "id": "565",
+          "mixset_category": "MGT_polish_token",
+          "genre": "NarrativeQA_LLMs",
+          "ai_score": 0.1124,
+          "original_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The most famous alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a large, aquatic creature resembling a plesiosaur o",
+          "revised_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The well-known alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a gigantic, aquatic creature resembling a plesiosaur",
+          "explanation": {
+            "ai_leaning_terms": [
+              [
+                "such",
+                0.0736
+              ],
+              [
+                "answer",
+                0.0327
+              ],
+              [
+                "dismissed",
+                0.0257
+              ],
+              [
+                "lives",
+                0.022
+              ],
+              [
+                "with",
+                0.0212
+              ]
+            ],
+            "human_leaning_terms": [
+              [
+                "there",
+                -0.3662
+              ],
+              [
+                "is",
+                -0.2783
+              ],
+              [
+                "no",
+                -0.1914
+              ],
+              [
+                "there is",
+                -0.1802
+              ],
+              [
+                "or",
+                -0.1669
+              ]
+            ]
+          }
+        },
+        {
+          "id": "2065",
+          "mixset_category": "MGT_polish_sentence",
+          "genre": "NarrativeQA_LLMs",
+          "ai_score": 0.1145,
+          "original_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The most famous alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a large, aquatic creature resembling a plesiosaur o",
+          "revised_preview": "There is no definitive answer to whether there is a large animal or creature lives in Loch Ness or not. The well-known alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a gigantic, aquatic creature resembling a plesiosaur or dragon. Nevertheless, there",
+          "explanation": {
+            "ai_leaning_terms": [
+              [
+                "such",
+                0.0735
+              ],
+              [
+                "widely",
+                0.0489
+              ],
+              [
+                "answer",
+                0.0326
+              ],
+              [
+                "dismissed",
+                0.0257
+              ],
+              [
+                "lives",
+                0.022
+              ]
+            ],
+            "human_leaning_terms": [
+              [
+                "there",
+                -0.3654
+              ],
+              [
+                "is",
+                -0.2777
+              ],
+              [
+                "or",
+                -0.1894
+              ],
+              [
+                "there is",
+                -0.1798
+              ],
+              [
+                "no",
+                -0.1541
+              ]
+            ]
+          }
+        },
+        {
+          "id": "538",
+          "mixset_category": "MGT_polish_token",
+          "genre": "NarrativeQA_LLMs",
+          "ai_score": 0.1276,
+          "original_preview": "Because diamonds are expensive, it is desirable to sell them before they get too dirty or damaged. With a diamond, this is relatively easy compared to other metals or materials because it can be removed by acid. Additionally, diamonds can be fused and/or cleaned after purchase. C",
+          "revised_preview": "Under the condition that diamonds are expensive, it is desirable to sell them before they get too dirty or damaged. With a diamond, this is relatively easy compared to other metals or materials because it can be removed by acid. Additionally, diamonds can be fused and/or cleaned ",
+          "explanation": {
+            "ai_leaning_terms": [
+              [
+                "additionally",
+                0.0842
+              ],
+              [
+                "can",
+                0.0805
+              ],
+              [
+                "its",
+                0.0558
+              ],
+              [
+                "into",
+                0.0497
+              ],
+              [
+                "metals",
+                0.038
+              ]
+            ],
+            "human_leaning_terms": [
+              [
+                "it is",
+                -0.2146
+              ],
+              [
+                "is",
+                -0.2026
+              ],
+              [
+                "it",
+                -0.1907
+              ],
+              [
+                "be",
+                -0.1501
+              ],
+              [
+                "or",
+                -0.1422
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    "llm_humanized_ai_note": {
+      "categories": [
+        "2llama_humanize",
+        "gpt4_humanize"
+      ],
+      "count": 600,
+      "flagged": 523,
+      "flagged_share": 0.8717,
+      "avg_score": 0.5042
+    }
+  },
+  "top_features": {
+    "ai_leaning": [
+      {
+        "term": "including",
+        "weight": 2.757
+      },
+      {
+        "term": "notable",
+        "weight": 2.3763
+      },
+      {
+        "term": "significant",
+        "weight": 2.2113
+      },
+      {
+        "term": "such as",
+        "weight": 1.8179
+      },
+      {
+        "term": "despite",
+        "weight": 1.7119
+      },
+      {
+        "term": "marked",
+        "weight": 1.6905
+      },
+      {
+        "term": "later",
+        "weight": 1.5893
+      },
+      {
+        "term": "renowned",
+        "weight": 1.5888
+      },
+      {
+        "term": "including the",
+        "weight": 1.5047
+      },
+      {
+        "term": "its",
+        "weight": 1.4611
+      },
+      {
+        "term": "remains",
+        "weight": 1.4525
+      },
+      {
+        "term": "legacy",
+        "weight": 1.4033
+      },
+      {
+        "term": "testament to",
+        "weight": 1.3966
+      },
+      {
+        "term": "testament",
+        "weight": 1.3364
+      },
+      {
+        "term": "earned",
+        "weight": 1.322
+      },
+      {
+        "term": "like",
+        "weight": 1.3011
+      },
+      {
+        "term": "such",
+        "weight": 1.2999
+      },
+      {
+        "term": "unique",
+        "weight": 1.2795
+      },
+      {
+        "term": "individuals",
+        "weight": 1.2759
+      },
+      {
+        "term": "journey",
+        "weight": 1.2631
+      }
+    ],
+    "human_leaning": [
+      {
+        "term": "is",
+        "weight": -3.0368
+      },
+      {
+        "term": "was",
+        "weight": -3.0057
+      },
+      {
+        "term": "of the",
+        "weight": -2.8295
+      },
+      {
+        "term": "he was",
+        "weight": -2.4173
+      },
+      {
+        "term": "there",
+        "weight": -2.4044
+      },
+      {
+        "term": "of",
+        "weight": -2.3484
+      },
+      {
+        "term": "it was",
+        "weight": -2.3037
+      },
+      {
+        "term": "it is",
+        "weight": -2.117
+      },
+      {
+        "term": "are",
+        "weight": -2.0895
+      },
+      {
+        "term": "it",
+        "weight": -1.9711
+      },
+      {
+        "term": "the",
+        "weight": -1.931
+      },
+      {
+        "term": "is the",
+        "weight": -1.8196
+      },
+      {
+        "term": "other",
+        "weight": -1.7178
+      },
+      {
+        "term": "in",
+        "weight": -1.7157
+      },
+      {
+        "term": "all",
+        "weight": -1.69
+      },
+      {
+        "term": "the first",
+        "weight": -1.6837
+      },
+      {
+        "term": "were",
+        "weight": -1.6451
+      },
+      {
+        "term": "died",
+        "weight": -1.6415
+      },
+      {
+        "term": "first",
+        "weight": -1.6378
+      },
+      {
+        "term": "as well",
+        "weight": -1.6295
+      }
+    ]
+  },
+  "drift_baseline": {
+    "vocab_size": 30000,
+    "gen_test_oov_rate": 0.2013,
+    "gen_test_human_oov_rate": 0.1972,
+    "gen_test_human_scores": {
+      "mean": 0.1807,
+      "std": 0.1126,
+      "p25": 0.0973,
+      "p50": 0.162,
+      "p75": 0.249,
+      "p90": 0.3343
+    },
+    "gen_test_ai_scores": {
+      "mean": 0.4862,
+      "std": 0.1975,
+      "p25": 0.3342,
+      "p50": 0.4553,
+      "p75": 0.6616,
+      "p90": 0.7781
+    },
+    "gen_test_combined_scores": {
+      "mean": 0.3771,
+      "std": 0.2259,
+      "p25": 0.1944,
+      "p50": 0.3503,
+      "p75": 0.5324,
+      "p90": 0.7182
+    }
+  }
+}

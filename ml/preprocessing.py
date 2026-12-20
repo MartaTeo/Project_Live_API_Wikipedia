@@ -46,6 +46,16 @@ def get_size_band(removed_words, added_words):
     return BANDS[2]
 
 
+def normalize_prose(text):
+    """Normalize smart quotes, dashes, and Unicode whitespace so training and live text match."""
+    if not text:
+        return ""
+    text = text.replace("\u2019", "'").replace("\u2018", "'")
+    text = text.replace("\u201c", '"').replace("\u201d", '"')
+    text = text.replace("\u2011", "-").replace("\u2013", "-").replace("\u2014", " - ")
+    return " ".join(text.split())
+
+
 def clean_wikitext(raw_text, min_words_per_line=8):
     """Strip MediaWiki markup (templates, refs, links, tables, categories) into plain prose."""
     if not raw_text:
@@ -97,7 +107,7 @@ def clean_wikitext(raw_text, min_words_per_line=8):
         if count_prose_words(line) >= min_words_per_line:
             clean_lines.append(line)
 
-    return " ".join(clean_lines)
+    return normalize_prose(" ".join(clean_lines))
 
 
 def extract_diff_features(before_text, after_text, clean_input=True, min_words_per_line=1):
@@ -106,8 +116,8 @@ def extract_diff_features(before_text, after_text, clean_input=True, min_words_p
         before_clean = clean_wikitext(before_text, min_words_per_line=min_words_per_line)
         after_clean = clean_wikitext(after_text, min_words_per_line=min_words_per_line)
     else:
-        before_clean = " ".join((before_text or "").split())
-        after_clean = " ".join((after_text or "").split())
+        before_clean = normalize_prose(before_text)
+        after_clean = normalize_prose(after_text)
 
     before_tokens = WORD_RE.findall(before_clean.casefold())
     after_tokens = WORD_RE.findall(after_clean.casefold())
