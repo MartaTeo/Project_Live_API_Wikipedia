@@ -39,6 +39,8 @@ REVISION_SCHEMA = StructType([
     StructField("namespace", IntegerType(), True),
     StructField("timestamp", LongType(), True),
     StructField("bot", BooleanType(), True),
+    StructField("user", StringType(), True),
+    StructField("comment", StringType(), True),
     StructField("old_revision", LongType(), True),
     StructField("new_revision", LongType(), True),
     StructField("status", StringType(), True),

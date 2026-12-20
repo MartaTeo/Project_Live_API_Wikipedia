@@ -26,11 +26,17 @@ from pyspark.sql.functions import (
     window,
 )
 
-# Let Python find spark_schema.py whether we run from repo root, spark/, or spark-submit
+# Let Python find spark_schema.py and ml/ helpers whether run from repo root, spark/, or spark-submit
 current_dir = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(current_dir)
+ml_dir = os.path.join(REPO_ROOT, "ml")
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
+if ml_dir not in sys.path:
+    sys.path.insert(0, ml_dir)
 
+from preprocessing import clean_wikitext, count_prose_words
+from scorer import PortableTextDetector, load_detector
 from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
 
 # Match Marta's Kafka handoff settings in kafka/README.md
@@ -42,9 +48,10 @@ STARTING_OFFSETS = os.getenv("STARTING_OFFSETS", "latest")
 CHECKPOINT_DIR = os.getenv("CHECKPOINT_DIR", "checkpoints")
 OUTPUT_BASE = os.getenv("OUTPUT_BASE", "output")
 
-REPO_ROOT = os.path.dirname(current_dir)
+PORTABLE_MODEL_PATH = os.getenv("PORTABLE_MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector_portable.json.gz"))
 MODEL_PATH = os.getenv("MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector.joblib"))
-AI_THRESHOLD = float(os.getenv("AI_THRESHOLD", "0.5"))
+METADATA_PATH = os.getenv("METADATA_PATH", os.path.join(REPO_ROOT, "ml", "model_metadata.json"))
+MIN_SCORABLE_WORDS = int(os.getenv("MIN_SCORABLE_WORDS", "5"))
 WATERMARK_MINUTES = 2
 REVISIONS_WATERMARK_MINUTES = int(os.getenv("REVISIONS_WATERMARK_MINUTES", "15"))
 REVISIONS_WATERMARK = f"{REVISIONS_WATERMARK_MINUTES} minutes"
@@ -63,26 +70,58 @@ if spark_version.startswith("4."):
     scala_version = "2.13"
 else:
     scala_version = "2.12"
-KAFKA_PACKAGE = f"org.apache.spark:spark-sql-kafka-0-10_{scala_version}:{spark_version}"
+KAFKA_PACKAGE = os.getenv(
+    "KAFKA_PACKAGE",
+    f"org.apache.spark:spark-sql-kafka-0-10_{scala_version}:{spark_version}",
+)
 
-# Load the trained ML model if it exists; otherwise use a simple placeholder score for now
-model = None
-model_version = "fallback-v0"
-if os.path.exists(MODEL_PATH):
-    import joblib
-    model = joblib.load(MODEL_PATH)
-    model_version = "tfidf-v1"
+
+def load_model():
+    """Load the portable pure-Python model (or joblib fallback) and frozen threshold safely."""
+    detector, version, meta_threshold, meta = load_detector(
+        portable_path=PORTABLE_MODEL_PATH,
+        joblib_path=MODEL_PATH,
+        metadata_path=METADATA_PATH,
+    )
+    env_threshold = os.getenv("AI_THRESHOLD")
+    if env_threshold is not None and env_threshold.strip() != "":
+        active_threshold = float(env_threshold)
+    else:
+        active_threshold = float(meta_threshold)
+    return detector, version, active_threshold, meta
+
+
+# Defensive load: uses pure-Python portable weights first, never crashes if joblib/sklearn is absent
+model, model_version, AI_THRESHOLD, model_metadata = load_model()
+
+
+def predict_ai_scores(texts):
+    """Score a batch of cleaned prose strings in one vectorized pass."""
+    if len(texts) == 0:
+        return []
+
+    if isinstance(model, PortableTextDetector):
+        return model.predict_scores(texts)
+
+    if model is not None:
+        probs = model.predict_proba(texts)
+        scores = []
+        for row in probs:
+            scores.append(float(row[1]))
+        return scores
+
+    # Simple placeholder score when no trained ML model is present
+    scores = []
+    for text in texts:
+        word_count = len((text or "").split())
+        score = 0.15 + 0.01 * min(word_count, 80)
+        scores.append(round(min(0.95, score), 3))
+    return scores
 
 
 def predict_ai_score(text):
-    if model is not None:
-        prob = model.predict_proba([text])[0][1]
-        return float(prob)
-
-    # Simple placeholder score until the offline ML model is added
-    word_count = len((text or "").split())
-    score = 0.15 + 0.01 * min(word_count, 80)
-    return round(min(0.95, score), 3)
+    """Score a single cleaned prose string."""
+    return predict_ai_scores([text])[0]
 
 
 def parse_raw_events(raw_df):
@@ -176,9 +215,10 @@ def validate_raw_events(parsed_df):
     return checked_df
 
 
-def parse_revisions(rev_raw_df):
-    """Parse pre-fetched diff messages from Marta's revisions topic and normalize titles."""
-    json_df = rev_raw_df.select(from_json(col("value").cast("string"), REVISION_SCHEMA).alias("r"))
+def parse_revisions_checked(rev_raw_df):
+    """Parse pre-fetched diff messages from Marta's revisions topic and tag malformed rows."""
+    raw_str_df = rev_raw_df.select(col("value").cast("string").alias("raw_rev_value"))
+    json_df = raw_str_df.withColumn("r", from_json(col("raw_rev_value"), REVISION_SCHEMA))
 
     rev_unix_ts = when(
         (col("r.timestamp") > 0) & (col("r.timestamp") < MAX_UNIX_TIMESTAMP),
@@ -186,12 +226,16 @@ def parse_revisions(rev_raw_df):
     )
 
     revisions_df = json_df.select(
+        col("raw_rev_value"),
+        col("r"),
         col("r.source").alias("source"),
         col("r.event_id").alias("event_id"),
         col("r.server_name").alias("server_name"),
         col("r.title").alias("raw_title"),
         coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp")).alias("event_ts"),
         col("r.bot").alias("bot"),
+        col("r.user").alias("user"),
+        col("r.comment").alias("comment"),
         col("r.old_revision").alias("old_revision"),
         col("r.new_revision").alias("new_revision"),
         col("r.status").alias("status"),
@@ -212,8 +256,48 @@ def parse_revisions(rev_raw_df):
         when((col("title").isNull()) | (col("title") == ""), col("event_id")).otherwise(col("title")),
     )
 
-    revisions_df = revisions_df.filter(col("event_id").isNotNull() & col("new_revision").isNotNull())
-    return revisions_df
+    # Tag malformed revision rows explicitly instead of silently dropping them
+    revisions_df = revisions_df.withColumn(
+        "rev_error",
+        when(col("r").isNull() | get_json_object(col("raw_rev_value"), "$").isNull(), "invalid revision JSON")
+        .when(col("event_id").isNull() | col("new_revision").isNull(), "missing event_id or new_revision")
+        .when(col("event_ts").isNull(), "missing or invalid revision timestamp")
+        .otherwise(None),
+    )
+
+    return revisions_df.drop("r")
+
+
+def parse_revisions(rev_raw_df):
+    """Return parsed revision rows with valid event_id and new_revision (keeps event_ts=None inspectable)."""
+    return (
+        parse_revisions_checked(rev_raw_df)
+        .filter(col("event_id").isNotNull() & col("new_revision").isNotNull())
+        .drop("raw_rev_value", "rev_error")
+    )
+
+
+def save_invalid_revisions(batch_df, batch_id):
+    """Save genuinely malformed messages from REVISIONS_TOPIC to invalid_events/."""
+    bad_rows = batch_df.select("raw_rev_value", "event_id", "new_revision", "rev_error").collect()
+    if len(bad_rows) == 0:
+        return
+
+    os.makedirs(INVALID_DIR, exist_ok=True)
+    records = []
+    for row in bad_rows:
+        records.append({
+            "batch_id": batch_id,
+            "topic": REVISIONS_TOPIC,
+            "event_id": row["event_id"],
+            "new_revision": row["new_revision"],
+            "error": row["rev_error"],
+            "raw_value": (row["raw_rev_value"] or "")[:500],
+        })
+
+    out_path = os.path.join(INVALID_DIR, f"invalid_revisions_batch_{batch_id}.jsonl")
+    write_jsonl_atomic(out_path, records)
+    print(f"Malformed revisions (batch {batch_id}): {len(records)} rows -> {out_path}")
 
 
 def format_utc(dt):
@@ -228,9 +312,14 @@ def write_json_atomic(path, data):
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def write_jsonl_atomic(path, items):
@@ -238,10 +327,15 @@ def write_jsonl_atomic(path, items):
     if parent:
         os.makedirs(parent, exist_ok=True)
     tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        for item in items:
-            f.write(json.dumps(item, ensure_ascii=False) + "\n")
-    os.replace(tmp_path, path)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            for item in items:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def save_invalid(batch_df, batch_id):
@@ -472,8 +566,15 @@ def score_revisions(batch_df, batch_id):
     unknown_bot_fetched = 0
     unknown_bot_usable = 0
     deletion_only_count = 0
+    unscorable_clean_count = 0
+
+    # Pass 1: clean wikitext and collect scorable records so ML inference runs in one batch
+    pending_records = []
+    texts_to_score = []
+    scorable_indices = []
 
     for row in rows:
+        row_dict = row.asDict()
         is_bot = row["bot"]
 
         if is_bot is True:
@@ -512,25 +613,97 @@ def score_revisions(batch_df, batch_id):
         if row["size_band"] is None:
             continue
 
-        # Idempotent key: wiki + revision ID + model version (from README section 04)
-        score_key = f"{row['server_name']}:{row['new_revision']}:{model_version}"
+        # Idempotent key: wiki + revision ID + model version (guard null server_name)
+        safe_server = row["server_name"] or "unknown"
+        score_key = f"{safe_server}:{row['new_revision']}:{model_version}"
 
         after_txt = row["after"] or ""
         before_txt = row["before"] or ""
 
-        # Pure deletions have empty after_txt; do not feed "" into the text-only classifier
+        # Clean raw MediaWiki wikitext into plain prose before scoring (matches offline training)
+        before_clean = clean_wikitext(before_txt, min_words_per_line=1)
+        after_clean = clean_wikitext(after_txt, min_words_per_line=1)
+        clean_word_count = count_prose_words(after_clean)
+
+        # Never score empty, markup-only, or too-short cleaned text
         if not after_txt.strip():
             deletion_only = True
-            score = None
-            is_high = None
+            skip_reason = "deletion_only"
+        elif clean_word_count == 0:
+            deletion_only = False
+            skip_reason = "no_clean_prose"
+        elif clean_word_count < MIN_SCORABLE_WORDS:
+            deletion_only = False
+            skip_reason = "too_short_after_cleaning"
         else:
             deletion_only = False
-            score = round(predict_ai_score(after_txt), 3)
-            is_high = score >= AI_THRESHOLD
+            skip_reason = None
 
+        # Only compute real wall-clock delay for live events (clamped >= 0.0 for tiny clock skew)
+        if row["event_ts"] is not None:
+            event_time_str = format_utc(row["event_ts"])
+            if row["source"] == "live":
+                delay_sec = max(0.0, round(time.time() - row["event_ts"].timestamp(), 2))
+            else:
+                delay_sec = None
+        else:
+            event_time_str = None
+            delay_sec = None
+
+        record = {
+            "score_key": score_key,
+            "event_id": row["event_id"],
+            "source": row["source"],
+            "server_name": safe_server,
+            "event_ts": event_time_str,
+            "title": row["title"],
+            "old_revision": row["old_revision"],
+            "new_revision": row["new_revision"],
+            "bot": is_bot,
+            "user": row_dict.get("user"),
+            "comment": row_dict.get("comment"),
+            "removed_words": row["removed_words"],
+            "added_words": row["added_words"],
+            "size_band": row["size_band"],
+            "before_text": before_txt[:1600],
+            "after_text": after_txt[:1600],
+            "before_clean_text": before_clean[:1600],
+            "after_clean_text": after_clean[:1600],
+            "clean_word_count": clean_word_count,
+            "deletion_only": deletion_only,
+            "skip_reason": skip_reason,
+            "ai_score": None,
+            "high_score": None,
+            "threshold": AI_THRESHOLD,
+            "end_to_end_delay": delay_sec,
+            "model_version": model_version,
+        }
+
+        if skip_reason is None:
+            scorable_indices.append(len(pending_records))
+            texts_to_score.append(after_clean)
+        pending_records.append(record)
+
+    # Pass 2: Run batched ML inference once for all scorable rows in this micro-batch
+    if len(texts_to_score) > 0:
+        batch_probs = predict_ai_scores(texts_to_score)
+        for rec_idx, prob in zip(scorable_indices, batch_probs):
+            score_val = round(float(prob), 3)
+            pending_records[rec_idx]["ai_score"] = score_val
+            pending_records[rec_idx]["high_score"] = score_val >= AI_THRESHOLD
+
+    # Pass 3: Deduplicate within batch by score_key and tally per-bot scoring metrics
+    for record in pending_records:
+        score_key = record["score_key"]
+        is_bot = record["bot"]
+        score = record["ai_score"]
+        is_high = record["high_score"]
         if score_key not in batch_scores_by_key:
-            if deletion_only:
+            if record["deletion_only"]:
                 deletion_only_count += 1
+            elif record["skip_reason"] is not None:
+                unscorable_clean_count += 1
+
             if is_bot is True:
                 bot_usable += 1
                 if score is not None:
@@ -545,40 +718,6 @@ def score_revisions(batch_df, batch_id):
                         human_high_score += 1
             else:
                 unknown_bot_usable += 1
-
-        # Only compute real wall-clock delay for live events (replay uses old fixture timestamps)
-        if row["event_ts"] is not None:
-            event_time_str = format_utc(row["event_ts"])
-            if row["source"] == "live":
-                delay_sec = round(time.time() - row["event_ts"].timestamp(), 2)
-            else:
-                delay_sec = None
-        else:
-            event_time_str = None
-            delay_sec = None
-
-        record = {
-            "score_key": score_key,
-            "event_id": row["event_id"],
-            "source": row["source"],
-            "server_name": row["server_name"],
-            "event_ts": event_time_str,
-            "title": row["title"],
-            "old_revision": row["old_revision"],
-            "new_revision": row["new_revision"],
-            "bot": is_bot,
-            "removed_words": row["removed_words"],
-            "added_words": row["added_words"],
-            "size_band": row["size_band"],
-            "before_text": before_txt[:1600],
-            "after_text": after_txt[:1600],
-            "deletion_only": deletion_only,
-            "ai_score": score,
-            "high_score": is_high,
-            "threshold": AI_THRESHOLD,
-            "end_to_end_delay": delay_sec,
-            "model_version": model_version,
-        }
         batch_scores_by_key[score_key] = record
 
     results = list(batch_scores_by_key.values())
@@ -621,6 +760,7 @@ def score_revisions(batch_df, batch_id):
         "fetched": fetched,
         "usable_prose": usable,
         "deletion_only": deletion_only_count,
+        "unscorable_after_cleaning": unscorable_clean_count,
         "diff_success": diff_success,
         "prose_yield": prose_yield,
         "bot_attempted": bot_attempted,
@@ -965,122 +1105,8 @@ def main():
         .dropDuplicatesWithinWatermark(["event_id"])
     )
 
-    # Query 1: Track stage counts and save only genuinely malformed/broken events to invalid_events/
-    invalid_query = (
-        checked_df.writeStream
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(save_invalid)
-        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "invalid"))
-        .start()
-    )
-
-    # Each stateful window query (tumbling, session, sliding) keeps its own checkpoint
-    # and state store, as required by Spark Structured Streaming.
-    # Query 2: 5-minute tumbling windows by bot flag
-    windows_df = (
-        valid_df
-        .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
-        .agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
-    )
-
-    window_query = (
-        windows_df.writeStream
-        .outputMode("update")
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(save_windows)
-        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "windows"))
-        .start()
-    )
-
-    # Query 3: 2-minute session windows per normalized article title (append mode)
-    sessions_df = (
-        valid_df
-        .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
-        .agg(
-            count("*").alias("edit_count"),
-            count(when(col("bot") == True, 1)).alias("bot_edits"),
-            count(when(col("bot") == False, 1)).alias("human_edits"),
-            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-        )
-    )
-
-    session_query = (
-        sessions_df.writeStream
-        .outputMode("append")
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(save_sessions)
-        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sessions"))
-        .start()
-    )
-
-    # Query 4: 10-minute sliding windows (updated every 2 minutes) by bot flag
-    sliding_df = (
-        valid_df
-        .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
-        .agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
-    )
-
-    sliding_query = (
-        sliding_df.writeStream
-        .outputMode("update")
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(save_sliding)
-        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sliding"))
-        .start()
-    )
-
-    # ------------------------------------------------------------
-    # Part B: Read pre-fetched diffs from Marta's revisions topic
-    # (no second MediaWiki API call needed in Spark!)
-    # ------------------------------------------------------------
-    rev_kafka_df = (
-        spark.readStream
-        .format("kafka")
-        .option("kafka.bootstrap.servers", KAFKA_SERVER)
-        .option("subscribe", REVISIONS_TOPIC)
-        .option("startingOffsets", STARTING_OFFSETS)
-        .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
-        .option("failOnDataLoss", "false")
-        .load()
-    )
-
-    revisions_df = (
-        parse_revisions(rev_kafka_df)
-        .filter(col("event_ts").isNotNull())
-        .withWatermark("event_ts", REVISIONS_WATERMARK)
-        .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
-    )
-
-    # Query 5: Score usable prose diffs and record retrieval health metrics
-    score_query = (
-        revisions_df.writeStream
-        .trigger(processingTime="10 seconds")
-        .foreachBatch(score_revisions)
-        .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "scored"))
-        .start()
-    )
-
-    print(f"Spark streaming started on {KAFKA_SERVER}")
-    print(f"  raw topic       : {RAW_TOPIC} (startingOffsets={STARTING_OFFSETS})")
-    print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
-    print(f"  checkpoints     : {CHECKPOINT_DIR}")
-    print(f"  output folder   : {OUTPUT_BASE}")
-    if model is not None:
-        print(f"  model           : {model_version} loaded from {MODEL_PATH} (threshold={AI_THRESHOLD})")
-    else:
-        print(f"  model           : {model_version} placeholder ({MODEL_PATH} not found, threshold={AI_THRESHOLD})")
-
-    # Register signal handlers AFTER Spark starts so Ctrl+C stops cleanly without Py4J tracebacks
+    # Start all streaming queries inside try/finally so a partial failure never leaks queries
+    queries = []
     stopping = False
 
     def handle_stop(signum, frame):
@@ -1090,8 +1116,144 @@ def main():
     signal.signal(signal.SIGINT, handle_stop)
     signal.signal(signal.SIGTERM, handle_stop)
 
-    queries = (invalid_query, window_query, session_query, sliding_query, score_query)
     try:
+        # Query 1: Track stage counts and save only genuinely malformed/broken events to invalid_events/
+        invalid_query = (
+            checked_df.writeStream
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(save_invalid)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "invalid"))
+            .start()
+        )
+        queries.append(invalid_query)
+
+        # Each stateful window query (tumbling, session, sliding) keeps its own checkpoint
+        # and state store, as required by Spark Structured Streaming.
+        # Query 2: 5-minute tumbling windows by bot flag
+        windows_df = (
+            valid_df
+            .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
+            .agg(
+                count("*").alias("edit_count"),
+                count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+                avg("byte_delta").alias("avg_byte_delta"),
+                spark_max("event_ts").alias("last_event_ts"),
+            )
+        )
+
+        window_query = (
+            windows_df.writeStream
+            .outputMode("update")
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(save_windows)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "windows"))
+            .start()
+        )
+        queries.append(window_query)
+
+        # Query 3: 2-minute session windows per normalized article title (append mode)
+        sessions_df = (
+            valid_df
+            .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
+            .agg(
+                count("*").alias("edit_count"),
+                count(when(col("bot") == True, 1)).alias("bot_edits"),
+                count(when(col("bot") == False, 1)).alias("human_edits"),
+                count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+            )
+        )
+
+        session_query = (
+            sessions_df.writeStream
+            .outputMode("append")
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(save_sessions)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sessions"))
+            .start()
+        )
+        queries.append(session_query)
+
+        # Query 4: 10-minute sliding windows (updated every 2 minutes) by bot flag
+        sliding_df = (
+            valid_df
+            .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
+            .agg(
+                count("*").alias("edit_count"),
+                count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+                avg("byte_delta").alias("avg_byte_delta"),
+                spark_max("event_ts").alias("last_event_ts"),
+            )
+        )
+
+        sliding_query = (
+            sliding_df.writeStream
+            .outputMode("update")
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(save_sliding)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sliding"))
+            .start()
+        )
+        queries.append(sliding_query)
+
+        # ------------------------------------------------------------
+        # Part B: Read pre-fetched diffs from Marta's revisions topic
+        # (no second MediaWiki API call needed in Spark!)
+        # ------------------------------------------------------------
+        rev_kafka_df = (
+            spark.readStream
+            .format("kafka")
+            .option("kafka.bootstrap.servers", KAFKA_SERVER)
+            .option("subscribe", REVISIONS_TOPIC)
+            .option("startingOffsets", STARTING_OFFSETS)
+            .option("maxOffsetsPerTrigger", MAX_OFFSETS_PER_TRIGGER)
+            .option("failOnDataLoss", "false")
+            .load()
+        )
+
+        rev_checked_df = parse_revisions_checked(rev_kafka_df)
+
+        # Query 5a: Route malformed revision messages to invalid_events/ instead of dropping silently
+        rev_invalid_query = (
+            rev_checked_df
+            .filter(col("rev_error").isNotNull())
+            .writeStream
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(save_invalid_revisions)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "rev_invalid"))
+            .start()
+        )
+        queries.append(rev_invalid_query)
+
+        revisions_df = (
+            rev_checked_df
+            .filter(col("rev_error").isNull())
+            .drop("raw_rev_value", "rev_error")
+            .withWatermark("event_ts", REVISIONS_WATERMARK)
+            .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
+        )
+
+        # Query 5b: Score usable prose diffs and record retrieval health metrics
+        score_query = (
+            revisions_df.writeStream
+            .trigger(processingTime="10 seconds")
+            .foreachBatch(score_revisions)
+            .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "scored"))
+            .start()
+        )
+        queries.append(score_query)
+
+        print(f"Spark streaming started on {KAFKA_SERVER}")
+        print(f"  raw topic       : {RAW_TOPIC} (startingOffsets={STARTING_OFFSETS})")
+        print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
+        print(f"  checkpoints     : {CHECKPOINT_DIR}")
+        print(f"  output folder   : {OUTPUT_BASE}")
+        if isinstance(model, PortableTextDetector):
+            print(f"  model           : {model_version} portable loaded from {PORTABLE_MODEL_PATH} (threshold={AI_THRESHOLD})")
+        elif model is not None:
+            print(f"  model           : {model_version} joblib loaded from {MODEL_PATH} (threshold={AI_THRESHOLD})")
+        else:
+            print(f"  model           : {model_version} placeholder (no model found, threshold={AI_THRESHOLD})")
+
         while not stopping:
             for q in queries:
                 if q.exception() is not None:

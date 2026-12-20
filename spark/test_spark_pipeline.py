@@ -527,8 +527,12 @@ def main():
         os.makedirs(test_output_dir, exist_ok=True)
 
         old_model = spark_streaming.model
+        old_version = spark_streaming.model_version
+        old_live_threshold = spark_streaming.AI_THRESHOLD
         try:
             spark_streaming.model = None
+            spark_streaming.model_version = "fallback-v0"
+            spark_streaming.AI_THRESHOLD = 0.5
             spark_streaming.OUTPUT_DIR = os.path.join(test_output_dir, "scored_edits")
             spark_streaming.METRICS_FILE = os.path.join(test_output_dir, "batch_metrics.jsonl")
             spark_streaming.WINDOW_DIR = os.path.join(test_output_dir, "window_metrics")
@@ -542,6 +546,8 @@ def main():
                 live_record = json.loads(f.readline())
         finally:
             spark_streaming.model = old_model
+            spark_streaming.model_version = old_version
+            spark_streaming.AI_THRESHOLD = old_live_threshold
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
             spark_streaming.WINDOW_DIR = old_window_dir_global
@@ -1041,6 +1047,7 @@ def main():
         old_invalid_dir = spark_streaming.INVALID_DIR
         old_stage_file = spark_streaming.STAGE_COUNTS_FILE
         old_threshold = spark_streaming.AI_THRESHOLD
+        old_b5_version = spark_streaming.model_version
 
         try:
             spark_streaming.INVALID_DIR = os.path.join(bug5_dir, "invalid_events")
@@ -1049,6 +1056,7 @@ def main():
             spark_streaming.METRICS_FILE = os.path.join(bug5_dir, "batch_metrics.jsonl")
             spark_streaming.WINDOW_DIR = os.path.join(bug5_dir, "window_metrics")
             spark_streaming.model = None
+            spark_streaming.model_version = "fallback-v0"
             spark_streaming.AI_THRESHOLD = 0.8
 
             # Part A: mix of valid enwiki edit + normal French edit + broken JSON
@@ -1150,6 +1158,7 @@ def main():
             spark_streaming.METRICS_FILE = old_metrics_file
             spark_streaming.WINDOW_DIR = old_window_dir_global
             spark_streaming.model = old_model
+            spark_streaming.model_version = old_b5_version
             spark_streaming.AI_THRESHOLD = old_threshold
             if os.path.exists(bug5_dir):
                 shutil.rmtree(bug5_dir)
