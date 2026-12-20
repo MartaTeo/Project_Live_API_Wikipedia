@@ -29,7 +29,7 @@ In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and rea
 - `test_late_events.py` — live Kafka test producer that sends malformed JSON, non-English edits, duplicates, a session burst `[T, T+2m30s)`, late events (1 min inside vs 5 min outside the 2-minute watermark), and `+5 min` / follow-up nudges to close the session window.
 
 Shared files at the repository root used by Spark:
-- `../docker-compose.yml` — unified Compose file for Kafka (`127.0.0.1:19092` / `kafka:29092`), topics, workers, and a Spark standalone cluster (`spark` Master UI on `8080` / `7077` + `spark-worker`).
+- `../docker-compose.yml` — unified Compose file for Kafka (`127.0.0.1:19092` / `kafka:29092`), topics, workers (`--profile live`), and an optional containerized Spark standalone cluster (`--profile spark-cluster`, bound to `127.0.0.1:8080` / `127.0.0.1:7077`).
 - `../.gitignore` — ignores `checkpoints/`, `output/`, and `__pycache__/`.
 
 ## What gets saved in `output/`
@@ -54,12 +54,12 @@ python3 -m pip install -r spark/requirements.txt
 
 ### Live stream
 
-From the repository root, start Kafka, the live Wikimedia workers, and Spark:
+From the repository root, start Kafka and the live Wikimedia workers:
 ```bash
 docker compose --profile live up --build -d
 ```
 
-Run Spark against the live Kafka topics (`127.0.0.1:19092`):
+Run Spark locally on the host against the live Kafka topics (`127.0.0.1:19092`):
 ```bash
 CHECKPOINT_DIR=checkpoints/live OUTPUT_BASE=output/live python3 spark/spark_streaming.py
 ```
@@ -74,12 +74,14 @@ spark-submit --packages org.apache.spark:spark-sql-kafka-0-10_2.13:4.1.1 spark/s
 
 ### Offline replay fixture
 
-To test without hitting Wikimedia, start Kafka + Spark cluster, create the topics, and load Marta's 6-event replay fixture:
+To test without hitting Wikimedia, start Kafka, create the topics, and load Marta's 6-event replay fixture:
 ```bash
-docker compose up -d --wait kafka spark spark-worker
+docker compose up -d --wait kafka
 docker compose run --rm --no-deps topics
 docker compose run --rm --no-deps --build producer replay
 ```
+
+*(If you also want the optional Docker Spark Master + Worker UI on `http://127.0.0.1:8080`, start them with `docker compose --profile spark-cluster up -d`.)*
 
 Then run Spark on the replay topics with a separate checkpoint and output folder:
 ```bash

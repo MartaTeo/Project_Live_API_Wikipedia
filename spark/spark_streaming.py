@@ -1066,6 +1066,10 @@ def main():
     print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
     print(f"  checkpoints     : {CHECKPOINT_DIR}")
     print(f"  output folder   : {OUTPUT_BASE}")
+    if model is not None:
+        print(f"  model           : {model_version} loaded from {MODEL_PATH} (threshold={AI_THRESHOLD})")
+    else:
+        print(f"  model           : {model_version} placeholder ({MODEL_PATH} not found, threshold={AI_THRESHOLD})")
 
     # Register signal handlers AFTER Spark starts so Ctrl+C stops cleanly without Py4J tracebacks
     stopping = False
