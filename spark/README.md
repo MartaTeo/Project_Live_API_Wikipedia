@@ -23,7 +23,7 @@ In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and rea
 - `spark_schema.py` — explicit Spark schemas for both Kafka topics (`EVENT_SCHEMA` for raw events and `REVISION_SCHEMA` for pre-fetched revision diffs).
 - `spark_streaming.py` — main Spark Structured Streaming job (automatically selects the Kafka connector jar matching PySpark 3.5.x or 4.x).
 - `requirements.txt` — Python dependencies needed to run Spark and the test scripts on the host (`pyspark`, `kafka-python`).
-- `test_spark_pipeline.py` — offline unit test script (14 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, `model_version` separation, and pure deletions.
+- `test_spark_pipeline.py` — offline unit test script (15 tests, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp-overflow/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, `model_version` separation, and pure deletions.
 - `test_streaming_recovery.py` — real offline Structured Streaming test (2 tests, no Docker or Kafka needed) using `readStream` + `availableNow=True` to verify watermark late-event dropping, cross-batch deduplication, session-window closing, and checkpoint stop/restart recovery.
 - `test_kafka_integration.py` — integration test (4 checks) verifying the 4 Docker Kafka topics and reading/cleaning the replay fixture with Spark.
 - `test_late_events.py` — live Kafka test producer that sends malformed JSON, non-English edits, duplicates, a session burst `[T, T+2m30s)`, late events (1 min inside vs 5 min outside the 2-minute watermark), and `+5 min` / follow-up nudges to close the session window.
@@ -96,7 +96,7 @@ Press `Ctrl+C` to stop Spark cleanly.
 
 ## How to run the tests
 
-1. **Offline unit tests (14 checks, no Docker or Kafka required):**
+1. **Offline unit tests (15 checks, no Docker or Kafka required):**
 ```bash
 python3 spark/test_spark_pipeline.py
 ```
