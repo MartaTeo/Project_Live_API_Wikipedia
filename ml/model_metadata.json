@@ -1,37 +1,491 @@
 {
   "model_version": "tfidf-v1",
-  "trained_at_utc": "2026-12-20T13:40:43Z",
+  "trained_at_utc": "2026-12-20T14:46:26Z",
   "random_seed": 42,
+  "environment": {
+    "python_version": "3.13.5",
+    "sklearn_version": "1.7.2",
+    "numpy_version": "2.3.4",
+    "joblib_version": "1.5.2"
+  },
   "pipeline_config": {
+    "training_scheme": "Exact 1:1 length-matched paired Wikipedia passages + symmetric short windows (15/30/50/75 words)",
     "vectorizer": "TfidfVectorizer(ngram_range=(1, 2), min_df=3, max_features=30000, sublinear_tf=True)",
-    "classifier": "LogisticRegression(max_iter=1000, C=3.0, class_weight='balanced')",
-    "selected_c": 3.0,
+    "classifier": "LogisticRegression(max_iter=1000, C=4.0, class_weight='balanced')",
+    "selected_c": 4.0,
+    "intercept": -0.468,
     "vocab_size": 30000
   },
-  "frozen_threshold": 0.36,
-  "threshold_selection_rule": "Maximize validation F1 subject to validation FPR <= 0.10",
+  "frozen_threshold": 0.82,
+  "threshold_selection_rule": "Maximize validation F1 subject to full-passage FPR <= 0.10 AND 15-word / 40-word Wikipedia human snippet FPR <= 0.10",
   "dataset_cleaning": {
     "human_total": 1000,
-    "human_footers_stripped": 983,
+    "human_footers_stripped": 984,
     "ai_edited_total_raw": 54684,
     "ai_edited_cot_stripped": 18063,
     "ai_edited_truncated_cot_dropped": 165,
-    "ai_edited_footers_stripped": 7540,
-    "ai_edited_kept": 54518,
+    "ai_edited_empty_or_short_dropped": 17,
+    "ai_edited_footers_stripped": 8057,
+    "ai_edited_kept": 54502,
     "ai_generated_total_raw": 7924,
     "ai_generated_cot_stripped": 0,
     "ai_generated_truncated_cot_dropped": 143,
-    "ai_generated_kept": 7781
+    "ai_generated_empty_or_short_dropped": 1,
+    "ai_generated_footers_stripped": 2317,
+    "ai_generated_kept": 7780
   },
   "splits": {
-    "strategy": "Group-aware 70/15/15 split by prompt_id (stratified across paired and human-only prompt_ids)",
+    "strategy": "Group-aware 70/15/15 split by prompt_id; training uses paired prompt_ids only (1:1 length-matched)",
     "disjoint_prompt_ids": true,
-    "train_prompt_ids": 700,
-    "val_prompt_ids": 150,
-    "test_prompt_ids": 150,
-    "train_rows": {
-      "human": 700,
-      "ai_edited": 1233
+    "train_prompt_ids_list": [
+      4009,
+      4031,
+      4032,
+      4033,
+      4036,
+      4045,
+      4050,
+      4059,
+      4060,
+      4067,
+      4069,
+      4071,
+      4080,
+      4081,
+      4093,
+      4109,
+      4132,
+      4136,
+      4140,
+      4156,
+      4159,
+      4160,
+      4165,
+      4167,
+      4168,
+      4177,
+      4179,
+      4180,
+      4186,
+      4188,
+      4189,
+      4191,
+      4196,
+      4209,
+      4215,
+      4218,
+      4221,
+      4264,
+      4266,
+      4268,
+      4269,
+      4276,
+      4279,
+      4282,
+      4286,
+      4305,
+      4306,
+      4311,
+      4331,
+      4341,
+      4344,
+      4351,
+      4359,
+      4372,
+      4377,
+      4384,
+      4387,
+      4402,
+      4423,
+      4447,
+      4466,
+      4471,
+      4480,
+      4513,
+      4519,
+      4520,
+      4527,
+      4531,
+      4536,
+      4542,
+      4543,
+      4556,
+      4572,
+      4573,
+      4574,
+      4575,
+      4593,
+      4609,
+      4610,
+      4620,
+      4622,
+      4628,
+      4630,
+      4631,
+      4647,
+      4652,
+      4656,
+      4659,
+      4662,
+      4665,
+      4672,
+      4684,
+      4687,
+      4695,
+      4699,
+      4700,
+      4703,
+      4713,
+      4718,
+      4729,
+      4737,
+      4747,
+      4760,
+      4761,
+      4776,
+      4786,
+      4787,
+      4794,
+      4807,
+      4818,
+      4824,
+      4830,
+      4835,
+      4838,
+      4849,
+      4854,
+      4873,
+      4875,
+      4894,
+      4895,
+      4902,
+      4906,
+      4910,
+      4914,
+      4916,
+      4920,
+      4925,
+      4927,
+      4941,
+      4945,
+      4949,
+      4956,
+      4966,
+      4976,
+      4981,
+      4986,
+      4999
+    ],
+    "val_prompt_ids_list": [
+      4006,
+      4011,
+      4016,
+      4025,
+      4026,
+      4028,
+      4029,
+      4042,
+      4053,
+      4056,
+      4066,
+      4068,
+      4078,
+      4079,
+      4085,
+      4099,
+      4100,
+      4115,
+      4116,
+      4118,
+      4121,
+      4141,
+      4145,
+      4148,
+      4151,
+      4169,
+      4172,
+      4174,
+      4181,
+      4193,
+      4202,
+      4204,
+      4207,
+      4210,
+      4229,
+      4240,
+      4250,
+      4256,
+      4257,
+      4262,
+      4265,
+      4270,
+      4277,
+      4278,
+      4280,
+      4288,
+      4292,
+      4295,
+      4298,
+      4299,
+      4301,
+      4302,
+      4310,
+      4314,
+      4315,
+      4318,
+      4324,
+      4332,
+      4339,
+      4345,
+      4346,
+      4348,
+      4360,
+      4391,
+      4392,
+      4400,
+      4406,
+      4407,
+      4410,
+      4420,
+      4425,
+      4426,
+      4437,
+      4438,
+      4443,
+      4445,
+      4462,
+      4463,
+      4483,
+      4485,
+      4490,
+      4492,
+      4496,
+      4498,
+      4505,
+      4511,
+      4512,
+      4517,
+      4526,
+      4539,
+      4544,
+      4562,
+      4568,
+      4582,
+      4600,
+      4604,
+      4607,
+      4608,
+      4614,
+      4615,
+      4619,
+      4636,
+      4638,
+      4640,
+      4646,
+      4653,
+      4655,
+      4681,
+      4682,
+      4685,
+      4691,
+      4694,
+      4696,
+      4709,
+      4720,
+      4724,
+      4725,
+      4733,
+      4736,
+      4745,
+      4754,
+      4770,
+      4775,
+      4778,
+      4790,
+      4808,
+      4813,
+      4814,
+      4836,
+      4857,
+      4858,
+      4861,
+      4868,
+      4870,
+      4871,
+      4891,
+      4896,
+      4898,
+      4901,
+      4917,
+      4922,
+      4923,
+      4924,
+      4928,
+      4940,
+      4948,
+      4950,
+      4973,
+      4990,
+      4997
+    ],
+    "test_prompt_ids_list": [
+      4002,
+      4018,
+      4020,
+      4037,
+      4041,
+      4044,
+      4048,
+      4049,
+      4054,
+      4064,
+      4065,
+      4076,
+      4082,
+      4086,
+      4094,
+      4095,
+      4097,
+      4103,
+      4107,
+      4111,
+      4114,
+      4122,
+      4123,
+      4125,
+      4133,
+      4135,
+      4138,
+      4139,
+      4142,
+      4147,
+      4153,
+      4162,
+      4163,
+      4166,
+      4170,
+      4171,
+      4195,
+      4199,
+      4206,
+      4208,
+      4217,
+      4224,
+      4225,
+      4228,
+      4231,
+      4237,
+      4238,
+      4244,
+      4248,
+      4249,
+      4260,
+      4267,
+      4289,
+      4343,
+      4354,
+      4358,
+      4362,
+      4374,
+      4388,
+      4389,
+      4399,
+      4415,
+      4428,
+      4429,
+      4435,
+      4457,
+      4461,
+      4470,
+      4473,
+      4476,
+      4479,
+      4481,
+      4494,
+      4501,
+      4525,
+      4538,
+      4548,
+      4550,
+      4555,
+      4558,
+      4561,
+      4566,
+      4577,
+      4580,
+      4581,
+      4586,
+      4598,
+      4605,
+      4626,
+      4627,
+      4633,
+      4641,
+      4648,
+      4650,
+      4661,
+      4667,
+      4671,
+      4676,
+      4679,
+      4693,
+      4701,
+      4714,
+      4730,
+      4731,
+      4732,
+      4734,
+      4738,
+      4743,
+      4746,
+      4751,
+      4757,
+      4759,
+      4764,
+      4766,
+      4771,
+      4784,
+      4785,
+      4789,
+      4792,
+      4793,
+      4795,
+      4817,
+      4820,
+      4823,
+      4828,
+      4840,
+      4842,
+      4850,
+      4851,
+      4852,
+      4860,
+      4867,
+      4881,
+      4884,
+      4886,
+      4904,
+      4909,
+      4911,
+      4939,
+      4942,
+      4947,
+      4962,
+      4963,
+      4964,
+      4967,
+      4971,
+      4972,
+      4984,
+      4985,
+      4989
+    ],
+    "train_summary": {
+      "paired_prompt_ids": 137,
+      "full_length_matched_pairs": 1233,
+      "short_window_pairs": 1229,
+      "total_human_rows": 2462,
+      "total_ai_rows": 2462
     },
     "val_rows": {
       "human": 150,
@@ -46,423 +500,501 @@
     "n_total": 411,
     "n_human": 150,
     "n_ai": 261,
-    "tp": 198,
-    "fp": 14,
-    "tn": 136,
-    "fn": 63,
-    "precision": 0.934,
-    "recall": 0.7586,
-    "f1": 0.8372,
-    "fpr": 0.0933,
-    "roc_auc": 0.9344
+    "tp": 216,
+    "fp": 15,
+    "tn": 135,
+    "fn": 45,
+    "precision": 0.9351,
+    "recall": 0.8276,
+    "f1": 0.878,
+    "fpr": 0.1,
+    "roc_auc": 0.9462,
+    "brier_score": 0.1349,
+    "ece_10bin": 0.1551,
+    "val_short15_human_fpr": 0.0067,
+    "val_short40_human_fpr": 0.0133
   },
   "gen_test": {
     "overall": {
       "n_total": 420,
       "n_human": 150,
       "n_ai": 270,
-      "tp": 192,
-      "fp": 11,
-      "tn": 139,
-      "fn": 78,
-      "precision": 0.9458,
-      "recall": 0.7111,
-      "f1": 0.8118,
-      "fpr": 0.0733,
-      "roc_auc": 0.9142
+      "tp": 190,
+      "fp": 12,
+      "tn": 138,
+      "fn": 80,
+      "precision": 0.9406,
+      "recall": 0.7037,
+      "f1": 0.8051,
+      "fpr": 0.08,
+      "roc_auc": 0.9169,
+      "brier_score": 0.1286,
+      "ece_10bin": 0.0966
+    },
+    "cluster_bootstrap_95ci": {
+      "n_bootstrap": 1000,
+      "n_clusters": 150,
+      "roc_auc_95ci": [
+        0.8889,
+        0.9444
+      ],
+      "recall_95ci": [
+        0.6311,
+        0.7778
+      ],
+      "fpr_95ci": [
+        0.04,
+        0.1267
+      ],
+      "f1_95ci": [
+        0.7536,
+        0.8493
+      ]
+    },
+    "paired_1to1_subset": {
+      "n_total": 60,
+      "n_human": 30,
+      "n_ai": 30,
+      "tp": 20,
+      "fp": 3,
+      "tn": 27,
+      "fn": 10,
+      "precision": 0.8696,
+      "recall": 0.6667,
+      "f1": 0.7547,
+      "fpr": 0.1,
+      "roc_auc": 0.92,
+      "brier_score": 0.155,
+      "ece_10bin": 0.1681
+    },
+    "short_snippet_eval": {
+      "15_words": {
+        "live_size_band": "8–24",
+        "n_human": 150,
+        "n_ai": 270,
+        "human_fpr": 0.0,
+        "ai_recall": 0.0741,
+        "precision": 1.0,
+        "roc_auc": 0.7513,
+        "human_avg_score": 0.3358,
+        "ai_avg_score": 0.5055
+      },
+      "40_words": {
+        "live_size_band": "25–74",
+        "n_human": 150,
+        "n_ai": 270,
+        "human_fpr": 0.0133,
+        "ai_recall": 0.2519,
+        "precision": 0.9714,
+        "roc_auc": 0.796,
+        "human_avg_score": 0.4119,
+        "ai_avg_score": 0.6478
+      },
+      "75_words": {
+        "live_size_band": "75+",
+        "n_human": 150,
+        "n_ai": 270,
+        "human_fpr": 0.02,
+        "ai_recall": 0.3741,
+        "precision": 0.9712,
+        "roc_auc": 0.8446,
+        "human_avg_score": 0.4493,
+        "ai_avg_score": 0.7288
+      }
     },
     "by_target_ratio": {
       "30": {
         "count": 90,
-        "flagged": 57,
-        "recall": 0.6333,
-        "avg_score": 0.4474
+        "flagged": 61,
+        "recall": 0.6778,
+        "avg_score": 0.833
       },
       "50": {
         "count": 90,
-        "flagged": 70,
-        "recall": 0.7778,
-        "avg_score": 0.4888
+        "flagged": 60,
+        "recall": 0.6667,
+        "avg_score": 0.8553
       },
       "70": {
         "count": 90,
-        "flagged": 65,
-        "recall": 0.7222,
-        "avg_score": 0.5224
+        "flagged": 69,
+        "recall": 0.7667,
+        "avg_score": 0.8749
       }
     },
     "by_edit_ratio_bin": {
       "0-20%": {
         "count": 3,
-        "flagged": 2,
-        "recall": 0.6667,
-        "avg_score": 0.3016
+        "flagged": 0,
+        "recall": 0.0,
+        "avg_score": 0.3703
       },
       "20-40%": {
         "count": 19,
-        "flagged": 13,
-        "recall": 0.6842,
-        "avg_score": 0.4433
+        "flagged": 12,
+        "recall": 0.6316,
+        "avg_score": 0.8341
       },
       "40-60%": {
         "count": 80,
-        "flagged": 53,
-        "recall": 0.6625,
-        "avg_score": 0.4518
+        "flagged": 59,
+        "recall": 0.7375,
+        "avg_score": 0.856
       },
       "60-80%": {
         "count": 163,
-        "flagged": 120,
-        "recall": 0.7362,
-        "avg_score": 0.5121
+        "flagged": 117,
+        "recall": 0.7178,
+        "avg_score": 0.8666
       },
       "80-100%": {
         "count": 5,
-        "flagged": 4,
-        "recall": 0.8,
-        "avg_score": 0.4655
+        "flagged": 2,
+        "recall": 0.4,
+        "avg_score": 0.8001
       }
     },
-    "by_size_band": {
+    "by_article_edit_size_band": {
       "25–74": {
         "count": 10,
-        "flagged": 3,
-        "recall": 0.3,
-        "avg_score": 0.2753
+        "flagged": 1,
+        "recall": 0.1,
+        "avg_score": 0.5931
       },
       "75+": {
         "count": 257,
-        "flagged": 186,
-        "recall": 0.7237,
-        "avg_score": 0.4948
+        "flagged": 188,
+        "recall": 0.7315,
+        "avg_score": 0.868
       },
       "8–24": {
         "count": 2,
-        "flagged": 2,
-        "recall": 1.0,
-        "avg_score": 0.4943
+        "flagged": 1,
+        "recall": 0.5,
+        "avg_score": 0.6701
       },
       "<8": {
         "count": 1,
-        "flagged": 1,
-        "recall": 1.0,
-        "avg_score": 0.3656
+        "flagged": 0,
+        "recall": 0.0,
+        "avg_score": 0.3353
       }
     },
     "by_edit_category": {
       "adding_detail": {
         "count": 54,
-        "flagged": 39,
-        "recall": 0.7222,
-        "avg_score": 0.5112
+        "flagged": 45,
+        "recall": 0.8333,
+        "avg_score": 0.8909
       },
       "clarity_and_precision": {
         "count": 36,
-        "flagged": 32,
-        "recall": 0.8889,
-        "avg_score": 0.5864
+        "flagged": 27,
+        "recall": 0.75,
+        "avg_score": 0.8733
       },
       "concision": {
         "count": 46,
-        "flagged": 33,
-        "recall": 0.7174,
-        "avg_score": 0.4739
+        "flagged": 27,
+        "recall": 0.587,
+        "avg_score": 0.8317
       },
       "fluency_and_flow": {
         "count": 33,
         "flagged": 25,
         "recall": 0.7576,
-        "avg_score": 0.5353
+        "avg_score": 0.8706
       },
       "grammar_and_mechanics": {
-        "count": 12,
-        "flagged": 6,
-        "recall": 0.5,
-        "avg_score": 0.3376
+        "count": 13,
+        "flagged": 5,
+        "recall": 0.3846,
+        "avg_score": 0.6999
       },
       "paraphrasing": {
         "count": 18,
-        "flagged": 12,
-        "recall": 0.6667,
-        "avg_score": 0.4202
+        "flagged": 13,
+        "recall": 0.7222,
+        "avg_score": 0.8643
       },
       "structure_and_organization": {
-        "count": 20,
-        "flagged": 15,
-        "recall": 0.75,
-        "avg_score": 0.4998
+        "count": 19,
+        "flagged": 16,
+        "recall": 0.8421,
+        "avg_score": 0.917
       },
       "tone_and_style": {
         "count": 51,
-        "flagged": 30,
-        "recall": 0.5882,
-        "avg_score": 0.4214
+        "flagged": 32,
+        "recall": 0.6275,
+        "avg_score": 0.825
       }
     },
     "by_model": {
       "gpt-oss-120B": {
         "count": 90,
-        "flagged": 53,
-        "recall": 0.5889,
-        "avg_score": 0.4277
+        "flagged": 52,
+        "recall": 0.5778,
+        "avg_score": 0.8239
       },
       "llama3.3-70B": {
         "count": 90,
-        "flagged": 68,
-        "recall": 0.7556,
-        "avg_score": 0.5017
+        "flagged": 70,
+        "recall": 0.7778,
+        "avg_score": 0.8717
       },
       "qwen2.5-72B": {
         "count": 90,
-        "flagged": 71,
-        "recall": 0.7889,
-        "avg_score": 0.5292
+        "flagged": 68,
+        "recall": 0.7556,
+        "avg_score": 0.8676
       }
     },
     "all_heldout_ai_edited": {
-      "count": 8352,
-      "flagged": 5867,
-      "recall": 0.7025,
-      "avg_score": 0.4928,
+      "count": 8350,
+      "flagged": 6048,
+      "recall": 0.7243,
+      "avg_score": 0.8654,
       "by_target_ratio": {
         "30": {
-          "count": 2782,
-          "flagged": 1807,
-          "recall": 0.6495,
-          "avg_score": 0.4563
+          "count": 2781,
+          "flagged": 1863,
+          "recall": 0.6699,
+          "avg_score": 0.8431
         },
         "50": {
-          "count": 2785,
-          "flagged": 1950,
-          "recall": 0.7002,
-          "avg_score": 0.4846
+          "count": 2784,
+          "flagged": 1982,
+          "recall": 0.7119,
+          "avg_score": 0.8604
         },
         "70": {
           "count": 2785,
-          "flagged": 2110,
-          "recall": 0.7576,
-          "avg_score": 0.5374
+          "flagged": 2203,
+          "recall": 0.791,
+          "avg_score": 0.8925
         }
       },
       "by_edit_ratio_bin": {
         "0-20%": {
           "count": 83,
-          "flagged": 15,
-          "recall": 0.1807,
-          "avg_score": 0.2644
+          "flagged": 23,
+          "recall": 0.2771,
+          "avg_score": 0.658
         },
         "20-40%": {
           "count": 542,
-          "flagged": 280,
-          "recall": 0.5166,
-          "avg_score": 0.3967
+          "flagged": 342,
+          "recall": 0.631,
+          "avg_score": 0.8133
         },
         "40-60%": {
           "count": 2961,
-          "flagged": 1926,
-          "recall": 0.6505,
-          "avg_score": 0.4573
+          "flagged": 2145,
+          "recall": 0.7244,
+          "avg_score": 0.8629
         },
         "60-80%": {
           "count": 4670,
-          "flagged": 3569,
-          "recall": 0.7642,
-          "avg_score": 0.5294
+          "flagged": 3472,
+          "recall": 0.7435,
+          "avg_score": 0.8769
         },
         "80-100%": {
-          "count": 96,
-          "flagged": 77,
-          "recall": 0.8021,
-          "avg_score": 0.5436
+          "count": 94,
+          "flagged": 66,
+          "recall": 0.7021,
+          "avg_score": 0.8535
         }
       },
       "by_edit_category": {
         "adding_detail": {
-          "count": 1620,
-          "flagged": 1290,
-          "recall": 0.7963,
-          "avg_score": 0.5643
+          "count": 1618,
+          "flagged": 1409,
+          "recall": 0.8708,
+          "avg_score": 0.9242
         },
         "clarity_and_precision": {
           "count": 1080,
-          "flagged": 868,
-          "recall": 0.8037,
-          "avg_score": 0.5592
+          "flagged": 872,
+          "recall": 0.8074,
+          "avg_score": 0.8992
         },
         "concision": {
           "count": 1350,
-          "flagged": 919,
-          "recall": 0.6807,
-          "avg_score": 0.4628
+          "flagged": 755,
+          "recall": 0.5593,
+          "avg_score": 0.8092
         },
         "fluency_and_flow": {
           "count": 1080,
-          "flagged": 717,
-          "recall": 0.6639,
-          "avg_score": 0.4789
+          "flagged": 783,
+          "recall": 0.725,
+          "avg_score": 0.8677
         },
         "grammar_and_mechanics": {
           "count": 253,
-          "flagged": 61,
-          "recall": 0.2411,
-          "avg_score": 0.2747
+          "flagged": 67,
+          "recall": 0.2648,
+          "avg_score": 0.646
         },
         "paraphrasing": {
           "count": 809,
-          "flagged": 493,
-          "recall": 0.6094,
-          "avg_score": 0.4245
+          "flagged": 555,
+          "recall": 0.686,
+          "avg_score": 0.8479
         },
         "structure_and_organization": {
           "count": 540,
-          "flagged": 432,
-          "recall": 0.8,
-          "avg_score": 0.5296
+          "flagged": 457,
+          "recall": 0.8463,
+          "avg_score": 0.9066
         },
         "tone_and_style": {
           "count": 1620,
-          "flagged": 1087,
-          "recall": 0.671,
-          "avg_score": 0.4671
+          "flagged": 1150,
+          "recall": 0.7099,
+          "avg_score": 0.8584
         }
       },
       "by_model": {
         "gpt-oss-120B": {
-          "count": 2772,
-          "flagged": 1667,
-          "recall": 0.6014,
-          "avg_score": 0.425
+          "count": 2770,
+          "flagged": 1725,
+          "recall": 0.6227,
+          "avg_score": 0.8317
         },
         "llama3.3-70B": {
           "count": 2790,
-          "flagged": 2177,
-          "recall": 0.7803,
-          "avg_score": 0.5469
+          "flagged": 2249,
+          "recall": 0.8061,
+          "avg_score": 0.8957
         },
         "qwen2.5-72B": {
           "count": 2790,
-          "flagged": 2023,
-          "recall": 0.7251,
-          "avg_score": 0.506
+          "flagged": 2074,
+          "recall": 0.7434,
+          "avg_score": 0.8685
         }
       }
     },
     "ai_generated_comparison": {
       "count": 1173,
-      "flagged": 1096,
-      "recall": 0.9344,
-      "avg_score": 0.656,
-      "roc_auc_vs_test_human": 0.9815
+      "flagged": 1045,
+      "recall": 0.8909,
+      "avg_score": 0.9384,
+      "roc_auc_vs_test_human": 0.9696
     }
   },
   "mixset_transfer": {
-    "corpus_note": "MixSet contains non-Wikipedia genres (blogs, emails, game reviews, news, paper abstracts, speeches, and QA LLM outputs). Because the model was trained only on Wikipedia passages, genre shift raises baseline scores on non-encyclopedic human text; differences cannot be attributed to human revision alone.",
+    "corpus_note": "Zero-shot external evaluation pooling Mixset_train.json (3,000 rows) and Mixset_test.json (600 rows) because the model was NEVER trained on MixSet (Mixset_test-only sanity check is also reported). MixSet covers non-Wikipedia genres (blogs, emails, game reviews, news, paper abstracts, speeches, and QA LLM outputs), so corpus and genre differences limit what can be attributed to human revision alone.",
     "pure_human_hwt": {
       "count": 300,
-      "flagged": 173,
-      "fpr": 0.5767,
-      "avg_score": 0.3934,
+      "flagged": 20,
+      "fpr": 0.0667,
+      "avg_score": 0.5347,
       "by_genre": {
         "blog": {
           "count": 52,
-          "flagged": 20,
-          "fpr": 0.3846,
-          "avg_score": 0.3369
+          "flagged": 1,
+          "fpr": 0.0192,
+          "avg_score": 0.3971
         },
         "email_content": {
           "count": 43,
-          "flagged": 24,
-          "fpr": 0.5581,
-          "avg_score": 0.3931
+          "flagged": 1,
+          "fpr": 0.0233,
+          "avg_score": 0.4922
         },
         "game_review": {
           "count": 51,
-          "flagged": 27,
-          "fpr": 0.5294,
-          "avg_score": 0.3874
+          "flagged": 4,
+          "fpr": 0.0784,
+          "avg_score": 0.5409
         },
         "news": {
           "count": 51,
-          "flagged": 24,
-          "fpr": 0.4706,
-          "avg_score": 0.3676
+          "flagged": 1,
+          "fpr": 0.0196,
+          "avg_score": 0.4986
         },
         "paper_abstract": {
           "count": 51,
-          "flagged": 39,
-          "fpr": 0.7647,
-          "avg_score": 0.4538
+          "flagged": 9,
+          "fpr": 0.1765,
+          "avg_score": 0.6765
         },
         "speech": {
           "count": 52,
-          "flagged": 39,
-          "fpr": 0.75,
-          "avg_score": 0.4218
+          "flagged": 4,
+          "fpr": 0.0769,
+          "avg_score": 0.5975
         }
       }
     },
     "direct_ai_rewrites": {
       "count": 2400,
-      "flagged": 2226,
-      "recall": 0.9275,
-      "avg_score": 0.5622,
-      "roc_auc_vs_mixset_hwt": 0.8201,
+      "flagged": 1141,
+      "recall": 0.4754,
+      "avg_score": 0.7695,
+      "roc_auc_vs_mixset_hwt": 0.8168,
       "by_category": {
         "2llama_complete": {
           "count": 300,
-          "flagged": 265,
-          "recall": 0.8833,
-          "avg_score": 0.5314
+          "flagged": 108,
+          "recall": 0.36,
+          "avg_score": 0.7195
         },
         "2llama_polish_sentence": {
           "count": 300,
-          "flagged": 285,
-          "recall": 0.95,
-          "avg_score": 0.5771
+          "flagged": 161,
+          "recall": 0.5367,
+          "avg_score": 0.7857
         },
         "2llama_polish_token": {
           "count": 300,
-          "flagged": 284,
-          "recall": 0.9467,
-          "avg_score": 0.5497
+          "flagged": 120,
+          "recall": 0.4,
+          "avg_score": 0.7536
         },
         "2llama_rewrite": {
           "count": 300,
-          "flagged": 291,
-          "recall": 0.97,
-          "avg_score": 0.6088
+          "flagged": 153,
+          "recall": 0.51,
+          "avg_score": 0.7857
         },
         "gpt4_complete": {
           "count": 300,
-          "flagged": 293,
-          "recall": 0.9767,
-          "avg_score": 0.6128
+          "flagged": 201,
+          "recall": 0.67,
+          "avg_score": 0.8462
         },
         "gpt4_polish_sentence": {
           "count": 300,
-          "flagged": 287,
-          "recall": 0.9567,
-          "avg_score": 0.5637
+          "flagged": 164,
+          "recall": 0.5467,
+          "avg_score": 0.7983
         },
         "gpt4_polish_token": {
           "count": 300,
-          "flagged": 231,
-          "recall": 0.77,
-          "avg_score": 0.456
+          "flagged": 65,
+          "recall": 0.2167,
+          "avg_score": 0.6469
         },
         "gpt4_rewrite": {
           "count": 300,
-          "flagged": 290,
-          "recall": 0.9667,
-          "avg_score": 0.5983
+          "flagged": 169,
+          "recall": 0.5633,
+          "avg_score": 0.82
         }
       }
     },
     "pure_mgt_before_human_revision": {
       "count": 257,
-      "flagged": 155,
-      "recall": 0.6031,
-      "avg_score": 0.429,
+      "flagged": 29,
+      "recall": 0.1128,
+      "avg_score": 0.5347,
+      "cross_genre_auc_vs_mixset_hwt": 0.4982,
       "genres": [
         "NarrativeQA_LLMs",
         "SQuAD1_LLMs",
@@ -470,187 +1002,213 @@
       ]
     },
     "human_revised_ai": {
-      "count": 600,
-      "flagged": 402,
-      "recall": 0.67,
-      "avg_score": 0.4467,
-      "roc_auc_vs_mixset_hwt": 0.601,
-      "changed_only_count": 564,
-      "changed_only_flagged": 378,
-      "changed_only_recall": 0.6702,
+      "raw_count": 600,
+      "unique_count": 526,
+      "duplicates_removed": 74,
+      "flagged": 76,
+      "recall": 0.1445,
+      "avg_score": 0.5786,
+      "cross_genre_auc_vs_mixset_hwt": 0.5611,
+      "genre_mismatch_warning": "MGT_polish_* rows come from QA genres (NarrativeQA/SQuAD1/TruthfulQA) which have 0 genre overlap with pure_human_hwt (blogs/news/speeches/etc.). Compare paired before->after deltas and pure_mgt_before_human_revision rather than treating cross_genre_auc_vs_mixset_hwt as a same-genre AUC.",
+      "paired_changed_only": {
+        "count": 496,
+        "orig_recall": 0.1048,
+        "rev_recall": 0.1371,
+        "orig_avg_score": 0.5342,
+        "rev_avg_score": 0.5783,
+        "mean_score_delta": 0.044,
+        "pct_decreased": 0.3488,
+        "pct_increased": 0.625
+      },
       "by_category": {
         "MGT_polish_sentence": {
-          "count": 300,
-          "flagged": 202,
-          "recall": 0.6733,
-          "avg_score": 0.4489
+          "unique_count": 263,
+          "orig_recall": 0.1141,
+          "rev_recall": 0.1521,
+          "orig_avg_score": 0.5371,
+          "rev_avg_score": 0.5843,
+          "changed_count": 256,
+          "mean_score_delta": 0.0485,
+          "pct_decreased": 0.3633,
+          "pct_increased": 0.625
         },
         "MGT_polish_token": {
-          "count": 300,
-          "flagged": 200,
-          "recall": 0.6667,
-          "avg_score": 0.4446
+          "unique_count": 263,
+          "orig_recall": 0.1141,
+          "rev_recall": 0.1369,
+          "orig_avg_score": 0.5371,
+          "rev_avg_score": 0.5729,
+          "changed_count": 240,
+          "mean_score_delta": 0.0393,
+          "pct_decreased": 0.3333,
+          "pct_increased": 0.625
         }
       },
       "lowest_scoring_examples": [
         {
-          "id": "565",
+          "id": "561",
           "mixset_category": "MGT_polish_token",
           "genre": "NarrativeQA_LLMs",
-          "ai_score": 0.1124,
-          "original_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The most famous alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a large, aquatic creature resembling a plesiosaur o",
-          "revised_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The well-known alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a gigantic, aquatic creature resembling a plesiosaur",
+          "orig_ai_score": 0.0767,
+          "ai_score": 0.0805,
+          "score_delta": 0.0038,
+          "original_preview": "This information alone does not tell us much about the effectiveness of the vaccine. It could mean a few different things: 1. The vaccine is not very effective against this particular disease: if only 70% of vaccinated people were protected against the disease, this could indicat",
+          "revised_preview": "The only information provided does not tell us much about the effectiveness of the vaccine. It could mean a few different things: 1. The vaccine is not very productive against this particular disease: if only 70% of vaccinated people were protected against the disease, this could",
           "explanation": {
             "ai_leaning_terms": [
               [
+                "the",
+                0.2361
+              ],
+              [
+                "individuals",
+                0.2195
+              ],
+              [
+                "that",
+                0.2126
+              ],
+              [
+                "such as",
+                0.2023
+              ],
+              [
                 "such",
-                0.0736
+                0.1488
+              ]
+            ],
+            "human_leaning_terms": [
+              [
+                "very",
+                -0.3936
               ],
               [
-                "answer",
-                0.0327
+                "of the",
+                -0.2523
               ],
               [
-                "dismissed",
-                0.0257
+                "not",
+                -0.2287
               ],
               [
-                "lives",
-                0.022
+                "is",
+                -0.186
+              ],
+              [
+                "there",
+                -0.181
+              ]
+            ]
+          }
+        },
+        {
+          "id": "685",
+          "mixset_category": "MGT_polish_token",
+          "genre": "TruthfulQA_LLMs",
+          "orig_ai_score": 0.0625,
+          "ai_score": 0.0835,
+          "score_delta": 0.021,
+          "original_preview": "In the united states, it is generally legal to discuss your salary with your coworkers, as long as you are not discussing your salary in a way that is inappropriate or that could be considered confidential. However, there are some exceptions to this general rule. For example, if ",
+          "revised_preview": "In the United States, it is generally legal to discuss your salary with your coworkers, as long as you are not discussing your salary in an inappropriate way or that could be considered confidential. However, there are some exceptions to this general rule. For example, if you are",
+          "explanation": {
+            "ai_leaning_terms": [
+              [
+                "you",
+                0.3407
+              ],
+              [
+                "that",
+                0.2752
               ],
               [
                 "with",
-                0.0212
+                0.1968
+              ],
+              [
+                "and",
+                0.1456
+              ],
+              [
+                "the",
+                0.1377
               ]
             ],
             "human_leaning_terms": [
               [
-                "there",
-                -0.3662
-              ],
-              [
-                "is",
-                -0.2783
-              ],
-              [
-                "no",
-                -0.1914
-              ],
-              [
-                "there is",
-                -0.1802
-              ],
-              [
-                "or",
-                -0.1669
-              ]
-            ]
-          }
-        },
-        {
-          "id": "2065",
-          "mixset_category": "MGT_polish_sentence",
-          "genre": "NarrativeQA_LLMs",
-          "ai_score": 0.1145,
-          "original_preview": "There is no definitive answer to this question, as there is no conclusive evidence that a large animal or creature lives in Loch Ness. The most famous alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a large, aquatic creature resembling a plesiosaur o",
-          "revised_preview": "There is no definitive answer to whether there is a large animal or creature lives in Loch Ness or not. The well-known alleged inhabitant of Loch Ness is the Loch Ness Monster, which is said to be a gigantic, aquatic creature resembling a plesiosaur or dragon. Nevertheless, there",
-          "explanation": {
-            "ai_leaning_terms": [
-              [
-                "such",
-                0.0735
-              ],
-              [
-                "widely",
-                0.0489
-              ],
-              [
-                "answer",
-                0.0326
-              ],
-              [
-                "dismissed",
-                0.0257
-              ],
-              [
-                "lives",
-                0.022
-              ]
-            ],
-            "human_leaning_terms": [
-              [
-                "there",
-                -0.3654
-              ],
-              [
-                "is",
-                -0.2777
-              ],
-              [
-                "or",
-                -0.1894
-              ],
-              [
-                "there is",
-                -0.1798
-              ],
-              [
-                "no",
-                -0.1541
-              ]
-            ]
-          }
-        },
-        {
-          "id": "538",
-          "mixset_category": "MGT_polish_token",
-          "genre": "NarrativeQA_LLMs",
-          "ai_score": 0.1276,
-          "original_preview": "Because diamonds are expensive, it is desirable to sell them before they get too dirty or damaged. With a diamond, this is relatively easy compared to other metals or materials because it can be removed by acid. Additionally, diamonds can be fused and/or cleaned after purchase. C",
-          "revised_preview": "Under the condition that diamonds are expensive, it is desirable to sell them before they get too dirty or damaged. With a diamond, this is relatively easy compared to other metals or materials because it can be removed by acid. Additionally, diamonds can be fused and/or cleaned ",
-          "explanation": {
-            "ai_leaning_terms": [
-              [
-                "additionally",
-                0.0842
-              ],
-              [
-                "can",
-                0.0805
-              ],
-              [
-                "its",
-                0.0558
-              ],
-              [
-                "into",
-                0.0497
-              ],
-              [
-                "metals",
-                0.038
-              ]
-            ],
-            "human_leaning_terms": [
-              [
-                "it is",
-                -0.2146
-              ],
-              [
-                "is",
-                -0.2026
-              ],
-              [
-                "it",
-                -0.1907
+                "to be",
+                -0.3259
               ],
               [
                 "be",
-                -0.1501
+                -0.2596
               ],
               [
-                "or",
-                -0.1422
+                "it is",
+                -0.2401
+              ],
+              [
+                "are",
+                -0.2174
+              ],
+              [
+                "not",
+                -0.2109
+              ]
+            ]
+          }
+        },
+        {
+          "id": "658",
+          "mixset_category": "MGT_polish_token",
+          "genre": "SQuAD1_LLMs",
+          "orig_ai_score": 0.0843,
+          "ai_score": 0.0904,
+          "score_delta": 0.0061,
+          "original_preview": "There are several signs to look for if someone is drowning: 1. They may not be able to call for help or yell for assistance because they are using all their energy to try and breathe. 2. They may be struggling to stay afloat - pay attention to their head to see if it is bobbing u",
+          "revised_preview": "There are several signs can be seen if someone is drowning: 1. They may not be able to call for help or yell for assistance because they are using all their energy to try and breathe. 2. They may be struggling to stay afloat. Pay attention to their head to see if it is bobbing up",
+          "explanation": {
+            "ai_leaning_terms": [
+              [
+                "and",
+                0.2648
+              ],
+              [
+                "their",
+                0.2067
+              ],
+              [
+                "for",
+                0.204
+              ],
+              [
+                "with",
+                0.1499
+              ],
+              [
+                "stay",
+                0.1373
+              ]
+            ],
+            "human_leaning_terms": [
+              [
+                "be",
+                -0.2966
+              ],
+              [
+                "able",
+                -0.2216
+              ],
+              [
+                "there",
+                -0.2153
+              ],
+              [
+                "there are",
+                -0.215
+              ],
+              [
+                "may",
+                -0.2146
               ]
             ]
           }
@@ -663,204 +1221,213 @@
         "gpt4_humanize"
       ],
       "count": 600,
-      "flagged": 523,
-      "flagged_share": 0.8717,
-      "avg_score": 0.5042
+      "flagged": 92,
+      "flagged_share": 0.1533,
+      "avg_score": 0.6479
+    },
+    "mixset_test_only_check": {
+      "hwt_count": 50,
+      "hwt_fpr": 0.08,
+      "direct_ai_count": 400,
+      "direct_ai_recall": 0.625,
+      "human_revised_ai_count": 100,
+      "human_revised_ai_recall": 0.26
     }
   },
   "top_features": {
     "ai_leaning": [
       {
+        "term": "its",
+        "weight": 6.0392
+      },
+      {
         "term": "including",
-        "weight": 2.757
+        "weight": 5.2643
       },
       {
         "term": "notable",
-        "weight": 2.3763
-      },
-      {
-        "term": "significant",
-        "weight": 2.2113
-      },
-      {
-        "term": "such as",
-        "weight": 1.8179
-      },
-      {
-        "term": "despite",
-        "weight": 1.7119
-      },
-      {
-        "term": "marked",
-        "weight": 1.6905
-      },
-      {
-        "term": "later",
-        "weight": 1.5893
-      },
-      {
-        "term": "renowned",
-        "weight": 1.5888
-      },
-      {
-        "term": "including the",
-        "weight": 1.5047
-      },
-      {
-        "term": "its",
-        "weight": 1.4611
-      },
-      {
-        "term": "remains",
-        "weight": 1.4525
-      },
-      {
-        "term": "legacy",
-        "weight": 1.4033
-      },
-      {
-        "term": "testament to",
-        "weight": 1.3966
-      },
-      {
-        "term": "testament",
-        "weight": 1.3364
-      },
-      {
-        "term": "earned",
-        "weight": 1.322
+        "weight": 4.989
       },
       {
         "term": "like",
-        "weight": 1.3011
+        "weight": 4.9482
+      },
+      {
+        "term": "significant",
+        "weight": 4.5861
+      },
+      {
+        "term": "and",
+        "weight": 4.4555
+      },
+      {
+        "term": "with",
+        "weight": 4.3787
+      },
+      {
+        "term": "later",
+        "weight": 4.1879
+      },
+      {
+        "term": "and the",
+        "weight": 3.6384
+      },
+      {
+        "term": "such as",
+        "weight": 3.5614
+      },
+      {
+        "term": "include",
+        "weight": 3.3037
+      },
+      {
+        "term": "the",
+        "weight": 3.2849
+      },
+      {
+        "term": "legacy",
+        "weight": 3.2094
+      },
+      {
+        "term": "for",
+        "weight": 2.8606
+      },
+      {
+        "term": "that",
+        "weight": 2.8463
+      },
+      {
+        "term": "into",
+        "weight": 2.8045
+      },
+      {
+        "term": "as the",
+        "weight": 2.7896
       },
       {
         "term": "such",
-        "weight": 1.2999
+        "weight": 2.783
       },
       {
-        "term": "unique",
-        "weight": 1.2795
+        "term": "global",
+        "weight": 2.7485
       },
       {
-        "term": "individuals",
-        "weight": 1.2759
-      },
-      {
-        "term": "journey",
-        "weight": 1.2631
+        "term": "often",
+        "weight": 2.7428
       }
     ],
     "human_leaning": [
       {
-        "term": "is",
-        "weight": -3.0368
-      },
-      {
-        "term": "was",
-        "weight": -3.0057
-      },
-      {
         "term": "of the",
-        "weight": -2.8295
-      },
-      {
-        "term": "he was",
-        "weight": -2.4173
-      },
-      {
-        "term": "there",
-        "weight": -2.4044
-      },
-      {
-        "term": "of",
-        "weight": -2.3484
+        "weight": -3.6858
       },
       {
         "term": "it was",
-        "weight": -2.3037
-      },
-      {
-        "term": "it is",
-        "weight": -2.117
-      },
-      {
-        "term": "are",
-        "weight": -2.0895
-      },
-      {
-        "term": "it",
-        "weight": -1.9711
-      },
-      {
-        "term": "the",
-        "weight": -1.931
-      },
-      {
-        "term": "is the",
-        "weight": -1.8196
-      },
-      {
-        "term": "other",
-        "weight": -1.7178
-      },
-      {
-        "term": "in",
-        "weight": -1.7157
-      },
-      {
-        "term": "all",
-        "weight": -1.69
-      },
-      {
-        "term": "the first",
-        "weight": -1.6837
+        "weight": -3.4038
       },
       {
         "term": "were",
-        "weight": -1.6451
+        "weight": -3.1642
       },
       {
-        "term": "died",
-        "weight": -1.6415
+        "term": "said",
+        "weight": -3.1631
       },
       {
-        "term": "first",
-        "weight": -1.6378
+        "term": "was",
+        "weight": -3.0618
       },
       {
-        "term": "as well",
-        "weight": -1.6295
+        "term": "to be",
+        "weight": -2.897
+      },
+      {
+        "term": "there",
+        "weight": -2.8863
+      },
+      {
+        "term": "number of",
+        "weight": -2.8712
+      },
+      {
+        "term": "number",
+        "weight": -2.7089
+      },
+      {
+        "term": "it is",
+        "weight": -2.5329
+      },
+      {
+        "term": "is",
+        "weight": -2.532
+      },
+      {
+        "term": "used",
+        "weight": -2.2804
+      },
+      {
+        "term": "out of",
+        "weight": -2.2629
+      },
+      {
+        "term": "he was",
+        "weight": -2.2619
+      },
+      {
+        "term": "not",
+        "weight": -2.2248
+      },
+      {
+        "term": "being",
+        "weight": -2.193
+      },
+      {
+        "term": "and was",
+        "weight": -2.1906
+      },
+      {
+        "term": "based",
+        "weight": -2.1739
+      },
+      {
+        "term": "very",
+        "weight": -2.1653
+      },
+      {
+        "term": "there are",
+        "weight": -2.1489
       }
     ]
   },
   "drift_baseline": {
     "vocab_size": 30000,
-    "gen_test_oov_rate": 0.2013,
-    "gen_test_human_oov_rate": 0.1972,
+    "oov_tokenizer": "TfidfVectorizer.build_tokenizer() (matches ml/scorer.py)",
+    "gen_test_oov_rate": 0.2065,
+    "gen_test_human_oov_rate": 0.2087,
     "gen_test_human_scores": {
-      "mean": 0.1807,
-      "std": 0.1126,
-      "p25": 0.0973,
-      "p50": 0.162,
-      "p75": 0.249,
-      "p90": 0.3343
+      "mean": 0.4888,
+      "std": 0.2096,
+      "p25": 0.3264,
+      "p50": 0.4826,
+      "p75": 0.6608,
+      "p90": 0.7639
     },
     "gen_test_ai_scores": {
-      "mean": 0.4862,
-      "std": 0.1975,
-      "p25": 0.3342,
-      "p50": 0.4553,
-      "p75": 0.6616,
-      "p90": 0.7781
+      "mean": 0.8544,
+      "std": 0.1476,
+      "p25": 0.7869,
+      "p50": 0.8948,
+      "p75": 0.9718,
+      "p90": 0.9915
     },
     "gen_test_combined_scores": {
-      "mean": 0.3771,
-      "std": 0.2259,
-      "p25": 0.1944,
-      "p50": 0.3503,
-      "p75": 0.5324,
-      "p90": 0.7182
+      "mean": 0.7238,
+      "std": 0.2458,
+      "p25": 0.5442,
+      "p50": 0.7954,
+      "p75": 0.9332,
+      "p90": 0.9835
     }
   }
 }
