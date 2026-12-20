@@ -220,3 +220,19 @@ def extract_diff_features(before_text, after_text, clean_input=True, min_words_p
         "is_zero_change": is_zero_change,
         "size_band": get_size_band(removed_words, added_words),
     }
+
+
+def extract_added_removed_text(before_clean, after_clean):
+    """Return (added_words_str, removed_words_str) for the words that actually changed in a diff."""
+    before_tokens = WORD_RE.findall((before_clean or "").casefold())
+    after_tokens = WORD_RE.findall((after_clean or "").casefold())
+    matcher = difflib.SequenceMatcher(None, before_tokens, after_tokens, autojunk=True)
+
+    added = []
+    removed = []
+    for op, i1, i2, j1, j2 in matcher.get_opcodes():
+        if op != "equal":
+            removed.extend(before_tokens[i1:i2])
+            added.extend(after_tokens[j1:j2])
+
+    return " ".join(added), " ".join(removed)
