@@ -124,6 +124,67 @@ def predict_ai_score(text):
     return predict_ai_scores([text])[0]
 
 
+def explain_clean_text(text, top_k=5):
+    """Return top AI-leaning and human-leaning terms for one cleaned prose edit."""
+    if not text or model is None:
+        return None
+
+    if isinstance(model, PortableTextDetector):
+        return model.explain(text, top_k=top_k)
+
+    # Support scikit-learn Pipeline fallback as well
+    if hasattr(model, "named_steps") and "tfidf" in model.named_steps and "clf" in model.named_steps:
+        vectorizer = model.named_steps["tfidf"]
+        classifier = model.named_steps["clf"]
+        feature_names = vectorizer.get_feature_names_out()
+        coefs = classifier.coef_[0]
+        vec = vectorizer.transform([text])
+
+        ai_terms = []
+        human_terms = []
+        for idx, tfidf_val in zip(vec.indices, vec.data):
+            contrib = float(tfidf_val * coefs[idx])
+            term = str(feature_names[idx])
+            if contrib > 0:
+                ai_terms.append((term, round(contrib, 4)))
+            elif contrib < 0:
+                human_terms.append((term, round(contrib, 4)))
+
+        ai_terms.sort(key=lambda item: item[1], reverse=True)
+        human_terms.sort(key=lambda item: item[1])
+        return {
+            "ai_leaning_terms": ai_terms[:top_k],
+            "human_leaning_terms": human_terms[:top_k],
+        }
+
+    return None
+
+
+def compute_clean_oov(text):
+    """Return exact TF-IDF out-of-vocabulary word rate for one cleaned prose edit."""
+    if not text or model is None:
+        return None
+
+    if isinstance(model, PortableTextDetector):
+        return model.compute_oov_rate(text)
+
+    if hasattr(model, "named_steps") and "tfidf" in model.named_steps:
+        vectorizer = model.named_steps["tfidf"]
+        vocab = vectorizer.vocabulary_
+        preprocess = vectorizer.build_preprocessor()
+        tokenize = vectorizer.build_tokenizer()
+        tokens = tokenize(preprocess(text))
+        if len(tokens) == 0:
+            return None
+        oov = 0
+        for tok in tokens:
+            if tok not in vocab:
+                oov += 1
+        return round(oov / len(tokens), 4)
+
+    return None
+
+
 def parse_raw_events(raw_df):
     """Parse raw JSON strings from Kafka and clean event_id, event_ts, and title step by step."""
     json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
@@ -306,6 +367,22 @@ def format_utc(dt):
     return datetime.fromtimestamp(dt.timestamp(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def parse_utc_timestamp(ts_str):
+    """Parse a UTC 'Z' or ISO offset timestamp string safely; return None if malformed."""
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        normalized = ts_str.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def write_json_atomic(path, data):
     # Write to a .tmp file first, then swap into place so Streamlit never reads a half-written file
     parent = os.path.dirname(path)
@@ -339,13 +416,16 @@ def write_jsonl_atomic(path, items):
 
 
 def save_invalid(batch_df, batch_id):
-    # Step 1: Count every event by validation outcome in Spark (tiny summary, never collects 90% of Wikimedia)
-    counts_rows = batch_df.groupBy("error").count().collect()
+    # Step 1: Count every event by (error, bot) in Spark (tiny summary, never collects 90% of Wikimedia)
+    counts_rows = batch_df.groupBy("error", "bot").count().collect()
     if len(counts_rows) == 0:
         return
 
     received = 0
     valid_enwiki_edits = 0
+    valid_enwiki_bot = 0
+    valid_enwiki_human = 0
+    valid_enwiki_unknown = 0
     filtered_non_enwiki = 0
     invalid_json = 0
     missing_server_name = 0
@@ -353,10 +433,17 @@ def save_invalid(batch_df, batch_id):
 
     for row in counts_rows:
         err = row["error"]
+        is_bot = row["bot"]
         cnt = int(row["count"])
         received += cnt
         if err is None:
             valid_enwiki_edits += cnt
+            if is_bot is True:
+                valid_enwiki_bot += cnt
+            elif is_bot is False:
+                valid_enwiki_human += cnt
+            else:
+                valid_enwiki_unknown += cnt
         elif err == "not enwiki article edit":
             filtered_non_enwiki += cnt
         elif err == "invalid JSON":
@@ -387,6 +474,9 @@ def save_invalid(batch_df, batch_id):
         "batch_id": batch_id,
         "received": received,
         "valid_enwiki_edits": valid_enwiki_edits,
+        "valid_enwiki_bot": valid_enwiki_bot,
+        "valid_enwiki_human": valid_enwiki_human,
+        "valid_enwiki_unknown": valid_enwiki_unknown,
         "filtered_non_enwiki": filtered_non_enwiki,
         "invalid_json": invalid_json,
         "missing_server_name": missing_server_name,
@@ -426,38 +516,40 @@ def save_invalid(batch_df, batch_id):
         )
 
 
-def update_score_windows(all_scores):
-    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band, model_version)."""
+def update_score_windows(all_scores, latest_batch_ts=None):
+    """Build 5-minute UTC event-time score summaries grouped by (window, bot, size_band, model_version, threshold)."""
     if len(all_scores) == 0:
         return
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
 
     buckets = {}
-    newest_event_ts = None
+    newest_dt = parse_utc_timestamp(latest_batch_ts)
 
     for rec in all_scores:
-        ts_str = rec.get("event_ts")
-        if ts_str is None:
+        dt = parse_utc_timestamp(rec.get("event_ts"))
+        if dt is None:
             continue
 
-        if newest_event_ts is None or ts_str > newest_event_ts:
-            newest_event_ts = ts_str
+        if newest_dt is None or dt > newest_dt:
+            newest_dt = dt
 
-        dt = datetime.strptime(ts_str, "%Y-%m-%dT%H:%M:%SZ")
         win_start_dt = dt.replace(minute=(dt.minute // 5) * 5, second=0, microsecond=0)
         win_end_dt = win_start_dt + timedelta(minutes=5)
         win_start = win_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         win_end = win_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         ver = rec.get("model_version")
-        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"), ver)
+        thr = rec.get("threshold")
+        key = (win_start, win_end, rec.get("bot"), rec.get("size_band"), ver, thr)
         if key not in buckets:
             buckets[key] = {
                 "window": {"start": win_start, "end": win_end},
+                "win_end_dt": win_end_dt,
                 "bot": rec.get("bot"),
                 "size_band": rec.get("size_band"),
                 "model_version": ver,
+                "threshold": thr,
                 "prose_count": 0,
                 "scored_count": 0,
                 "deletion_only_count": 0,
@@ -480,12 +572,10 @@ def update_score_windows(all_scores):
             b["delay_sum"] += float(rec["end_to_end_delay"])
             b["delay_count"] += 1
 
-    # Match the 15-minute revisions watermark so buckets stay "provisional" while delayed diffs can still arrive
-    watermark_str = None
-    if newest_event_ts is not None:
-        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+    # Match the 15-minute revisions watermark so buckets close even on low-prose batches
+    watermark_dt = None
+    if newest_dt is not None:
         watermark_dt = newest_dt - timedelta(minutes=REVISIONS_WATERMARK_MINUTES)
-        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     summary_rows = []
     for b in buckets.values():
@@ -501,7 +591,7 @@ def update_score_windows(all_scores):
         else:
             avg_delay = None
 
-        if watermark_str is not None and b["window"]["end"] <= watermark_str:
+        if watermark_dt is not None and b["win_end_dt"] <= watermark_dt:
             status = "closed"
         else:
             status = "provisional"
@@ -511,6 +601,7 @@ def update_score_windows(all_scores):
             "bot": b["bot"],
             "size_band": b["size_band"],
             "model_version": b["model_version"],
+            "threshold": b["threshold"],
             "prose_count": b["prose_count"],
             "scored_count": b["scored_count"],
             "deletion_only_count": b["deletion_only_count"],
@@ -528,10 +619,115 @@ def update_score_windows(all_scores):
             str(r["bot"]),
             str(r["size_band"]),
             str(r["model_version"]),
+            str(r["threshold"]),
         )
     )
     latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
     write_json_atomic(latest_score_win_path, summary_rows)
+
+
+def update_drift_summary(all_scores):
+    """Compare rolling live scores & OOV rates against the offline GEN drift baseline."""
+    if len(all_scores) == 0:
+        return
+
+    os.makedirs(WINDOW_DIR, exist_ok=True)
+    baseline = model_metadata.get("drift_baseline", {}) if isinstance(model_metadata, dict) else {}
+    base_human_mean = baseline.get("gen_test_human_scores", {}).get("mean")
+    base_ai_mean = baseline.get("gen_test_ai_scores", {}).get("mean")
+    base_oov = baseline.get("gen_test_oov_rate")
+
+    live_scores = []
+    live_oovs = []
+    high_count = 0
+    bot_anomalies = []
+
+    for rec in all_scores:
+        if rec.get("model_version") != model_version:
+            continue
+        score = rec.get("ai_score")
+        if score is None:
+            continue
+        live_scores.append(float(score))
+        if rec.get("high_score") is True:
+            high_count += 1
+        if rec.get("oov_rate") is not None:
+            live_oovs.append(float(rec["oov_rate"]))
+
+        # Flag high-scoring routine bot edits as anomalies for README section 05 inspection
+        if rec.get("bot") is True and rec.get("high_score") is True:
+            bot_anomalies.append({
+                "score_key": rec.get("score_key"),
+                "event_ts": rec.get("event_ts"),
+                "title": rec.get("title"),
+                "new_revision": rec.get("new_revision"),
+                "user": rec.get("user"),
+                "comment": rec.get("comment"),
+                "size_band": rec.get("size_band"),
+                "ai_score": score,
+                "threshold": rec.get("threshold"),
+                "oov_rate": rec.get("oov_rate"),
+                "explanation": rec.get("explanation"),
+                "after_clean_preview": (rec.get("after_clean_text") or "")[:280],
+            })
+
+    bot_anomalies.sort(key=lambda item: item["ai_score"], reverse=True)
+
+    scored_count = len(live_scores)
+    if scored_count > 0:
+        live_mean_score = round(sum(live_scores) / scored_count, 4)
+        live_high_share = round(high_count / scored_count, 4)
+    else:
+        live_mean_score = None
+        live_high_share = None
+
+    if len(live_oovs) > 0:
+        live_mean_oov = round(sum(live_oovs) / len(live_oovs), 4)
+    else:
+        live_mean_oov = None
+
+    if live_mean_score is not None and base_human_mean is not None:
+        score_shift = round(live_mean_score - float(base_human_mean), 4)
+    else:
+        score_shift = None
+
+    if live_mean_oov is not None and base_oov is not None:
+        oov_shift = round(live_mean_oov - float(base_oov), 4)
+    else:
+        oov_shift = None
+
+    oov_drift_alert = (
+        scored_count >= 5
+        and oov_shift is not None
+        and oov_shift > 0.15
+    )
+    score_shift_alert = (
+        scored_count >= 5
+        and live_mean_score is not None
+        and base_ai_mean is not None
+        and live_mean_score > float(base_ai_mean)
+    )
+
+    drift_report = {
+        "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "model_version": model_version,
+        "threshold": AI_THRESHOLD,
+        "live_scored_count": scored_count,
+        "live_mean_score": live_mean_score,
+        "live_high_score_share": live_high_share,
+        "live_mean_oov_rate": live_mean_oov,
+        "baseline_human_mean_score": base_human_mean,
+        "baseline_ai_mean_score": base_ai_mean,
+        "baseline_oov_rate": base_oov,
+        "score_shift_vs_baseline_human": score_shift,
+        "oov_shift_vs_baseline": oov_shift,
+        "oov_drift_alert": oov_drift_alert,
+        "score_shift_alert": score_shift_alert,
+        "high_scoring_bot_anomaly_count": len(bot_anomalies),
+        "high_scoring_bot_anomalies": bot_anomalies[:10],
+    }
+    drift_path = os.path.join(WINDOW_DIR, "latest_drift.json")
+    write_json_atomic(drift_path, drift_report)
 
 
 def score_revisions(batch_df, batch_id):
@@ -565,8 +761,14 @@ def score_revisions(batch_df, batch_id):
     unknown_bot_attempted = 0
     unknown_bot_fetched = 0
     unknown_bot_usable = 0
+    unknown_bot_scored = 0
+    unknown_bot_high_score = 0
     deletion_only_count = 0
     unscorable_clean_count = 0
+
+    # Track the latest revision event_ts across ALL rows in the batch (even non-prose/failed rows)
+    # so score windows can transition from provisional -> closed on low-prose batches too
+    latest_batch_ts = None
 
     # Pass 1: clean wikitext and collect scorable records so ML inference runs in one batch
     pending_records = []
@@ -576,6 +778,10 @@ def score_revisions(batch_df, batch_id):
     for row in rows:
         row_dict = row.asDict()
         is_bot = row["bot"]
+
+        row_ts_str = format_utc(row["event_ts"])
+        if row_ts_str is not None and (latest_batch_ts is None or row_ts_str > latest_batch_ts):
+            latest_batch_ts = row_ts_str
 
         if is_bot is True:
             bot_attempted += 1
@@ -675,6 +881,8 @@ def score_revisions(batch_df, batch_id):
             "ai_score": None,
             "high_score": None,
             "threshold": AI_THRESHOLD,
+            "oov_rate": None,
+            "explanation": None,
             "end_to_end_delay": delay_sec,
             "model_version": model_version,
         }
@@ -687,10 +895,12 @@ def score_revisions(batch_df, batch_id):
     # Pass 2: Run batched ML inference once for all scorable rows in this micro-batch
     if len(texts_to_score) > 0:
         batch_probs = predict_ai_scores(texts_to_score)
-        for rec_idx, prob in zip(scorable_indices, batch_probs):
+        for rec_idx, clean_text, prob in zip(scorable_indices, texts_to_score, batch_probs):
             score_val = round(float(prob), 3)
             pending_records[rec_idx]["ai_score"] = score_val
             pending_records[rec_idx]["high_score"] = score_val >= AI_THRESHOLD
+            pending_records[rec_idx]["oov_rate"] = compute_clean_oov(clean_text)
+            pending_records[rec_idx]["explanation"] = explain_clean_text(clean_text, top_k=5)
 
     # Pass 3: Deduplicate within batch by score_key and tally per-bot scoring metrics
     for record in pending_records:
@@ -718,6 +928,10 @@ def score_revisions(batch_df, batch_id):
                         human_high_score += 1
             else:
                 unknown_bot_usable += 1
+                if score is not None:
+                    unknown_bot_scored += 1
+                    if is_high:
+                        unknown_bot_high_score += 1
         batch_scores_by_key[score_key] = record
 
     results = list(batch_scores_by_key.values())
@@ -756,6 +970,8 @@ def score_revisions(batch_df, batch_id):
     # Upsert batch health stats by batch_id so a crash/retry never duplicates metrics
     batch_summary = {
         "batch_id": batch_id,
+        "model_version": model_version,
+        "threshold": AI_THRESHOLD,
         "attempted": attempted,
         "fetched": fetched,
         "usable_prose": usable,
@@ -767,17 +983,21 @@ def score_revisions(batch_df, batch_id):
         "bot_fetched": bot_fetched,
         "bot_usable": bot_usable,
         "bot_scored": bot_scored,
+        "bot_high_score": bot_high_score,
         "bot_diff_success": bot_diff_success,
         "bot_high_score_share": bot_high_score_share,
         "human_attempted": human_attempted,
         "human_fetched": human_fetched,
         "human_usable": human_usable,
         "human_scored": human_scored,
+        "human_high_score": human_high_score,
         "human_diff_success": human_diff_success,
         "human_high_score_share": human_high_score_share,
         "unknown_bot_attempted": unknown_bot_attempted,
         "unknown_bot_fetched": unknown_bot_fetched,
         "unknown_bot_usable": unknown_bot_usable,
+        "unknown_bot_scored": unknown_bot_scored,
+        "unknown_bot_high_score": unknown_bot_high_score,
     }
 
     metrics_by_id = {}
@@ -847,7 +1067,12 @@ def score_revisions(batch_df, batch_id):
         all_scores = list(scores_by_key.values())
         all_scores.sort(key=lambda r: (r["event_ts"] or "", r["score_key"]))
         write_jsonl_atomic(scores_file, all_scores)
-        update_score_windows(all_scores)
+        update_score_windows(all_scores, latest_batch_ts=latest_batch_ts)
+        update_drift_summary(all_scores)
+    elif len(scores_by_key) > 0 and latest_batch_ts is not None:
+        # Even when a batch has 0 usable prose diffs, advance window closure using the batch timestamp
+        all_scores = list(scores_by_key.values())
+        update_score_windows(all_scores, latest_batch_ts=latest_batch_ts)
 
     total_stored = len(scores_by_key)
 
@@ -903,21 +1128,20 @@ def save_windows(batch_df, batch_id):
         merged[key] = rec
 
     # Mark windows as "closed" once their end time is at or before (max_event_ts - 2 minutes)
-    newest_event_ts = None
+    newest_dt = None
     for rec in merged.values():
-        ts = rec.get("last_event_ts")
-        if ts is not None and (newest_event_ts is None or ts > newest_event_ts):
-            newest_event_ts = ts
+        ts_dt = parse_utc_timestamp(rec.get("last_event_ts"))
+        if ts_dt is not None and (newest_dt is None or ts_dt > newest_dt):
+            newest_dt = ts_dt
 
-    watermark_str = None
-    if newest_event_ts is not None:
-        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+    watermark_dt = None
+    if newest_dt is not None:
         watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
-        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     all_records = list(merged.values())
     for rec in all_records:
-        if watermark_str is not None and rec["window"]["end"] <= watermark_str:
+        end_dt = parse_utc_timestamp(rec["window"].get("end"))
+        if watermark_dt is not None and end_dt is not None and end_dt <= watermark_dt:
             rec["status"] = "closed"
         else:
             rec["status"] = "provisional"
@@ -1039,21 +1263,20 @@ def save_sliding(batch_df, batch_id):
         key = (rec["window"]["start"], rec["window"]["end"], rec["bot"])
         merged[key] = rec
 
-    newest_event_ts = None
+    newest_dt = None
     for rec in merged.values():
-        ts = rec.get("last_event_ts")
-        if ts is not None and (newest_event_ts is None or ts > newest_event_ts):
-            newest_event_ts = ts
+        ts_dt = parse_utc_timestamp(rec.get("last_event_ts"))
+        if ts_dt is not None and (newest_dt is None or ts_dt > newest_dt):
+            newest_dt = ts_dt
 
-    watermark_str = None
-    if newest_event_ts is not None:
-        newest_dt = datetime.strptime(newest_event_ts, "%Y-%m-%dT%H:%M:%SZ")
+    watermark_dt = None
+    if newest_dt is not None:
         watermark_dt = newest_dt - timedelta(minutes=WATERMARK_MINUTES)
-        watermark_str = watermark_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     all_records = list(merged.values())
     for rec in all_records:
-        if watermark_str is not None and rec["window"]["end"] <= watermark_str:
+        end_dt = parse_utc_timestamp(rec["window"].get("end"))
+        if watermark_dt is not None and end_dt is not None and end_dt <= watermark_dt:
             rec["status"] = "closed"
         else:
             rec["status"] = "provisional"
