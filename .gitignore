@@ -1,5 +1,11 @@
 __pycache__/
 *.pyc
 .DS_Store
+.venv/
+*.tmp
+.pytest_cache/
+.ipynb_checkpoints/
 checkpoints/
 output/
+pilot_rerun.json
+pilot_results.json

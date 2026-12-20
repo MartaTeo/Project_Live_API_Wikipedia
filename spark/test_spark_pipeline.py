@@ -1455,6 +1455,418 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
+        # TEST 16: Portable ML model, frozen threshold, wikitext cleaning, and markup-only skip
+        # ------------------------------------------------------------
+        print("\n=== Test 16: Portable ML wiring, wikitext cleaning, and markup-only skip ===")
+
+        ml_test_dir = os.path.join(current_dir, "_tmp_test_ml_wiring")
+        if os.path.exists(ml_test_dir):
+            shutil.rmtree(ml_test_dir)
+        os.makedirs(ml_test_dir, exist_ok=True)
+
+        rev_raw_wiki = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "ml-wiki-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Fixture_Lake",
+            "namespace": 0,
+            "timestamp": 1767276120,
+            "bot": False,
+            "user": "EditorA",
+            "comment": "Clarified lead sentence",
+            "old_revision": 8100,
+            "new_revision": 8101,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 0,
+            "added_words": 14,
+            "size_band": "8–24",
+            "before": "'''Fixture Lake''' is a small lake in France.",
+            "after": (
+                "== Geography ==\n"
+                "'''Fixture Lake''' is a small [[glacial lake|mountain lake]] located in southern France.<ref>Atlas 2020</ref>{{cn}}\n"
+                "[[Category:Lakes of France]]"
+            ),
+        })
+        rev_markup_only = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "ml-markup-2",
+            "server_name": "en.wikipedia.org",
+            "title": "Markup_Only_Page",
+            "namespace": 0,
+            "timestamp": 1767276130,
+            "bot": True,
+            "user": "TagBot",
+            "comment": "Added stub tag",
+            "old_revision": 8200,
+            "new_revision": 8201,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 10,
+            "added_words": 0,
+            "size_band": "8–24",
+            "before": "Old paragraph that was removed.",
+            "after": "{{stub}}\n[[Category:Lakes of France]]",
+        })
+        rev_too_short = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "ml-short-3",
+            "server_name": "en.wikipedia.org",
+            "title": "Short_After_Page",
+            "namespace": 0,
+            "timestamp": 1767276140,
+            "bot": False,
+            "old_revision": 8300,
+            "new_revision": 8301,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 10,
+            "added_words": 2,
+            "size_band": "8–24",
+            "before": "A longer original paragraph with many words.",
+            "after": "Short note.",
+        })
+
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(ml_test_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(ml_test_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(ml_test_dir, "window_metrics")
+
+            ml_rev_df = spark_streaming.parse_revisions(
+                spark.createDataFrame([(rev_raw_wiki,), (rev_markup_only,), (rev_too_short,)], ["value"])
+            )
+            spark_streaming.score_revisions(ml_rev_df, batch_id=0)
+
+            ml_scores = {}
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        rec = json.loads(line)
+                        ml_scores[rec["event_id"]] = rec
+
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                ml_batch_metrics = json.loads(f.readline())
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(ml_test_dir):
+                shutil.rmtree(ml_test_dir)
+
+        wiki_rec = ml_scores.get("ml-wiki-1", {})
+        markup_rec = ml_scores.get("ml-markup-2", {})
+        short_rec = ml_scores.get("ml-short-3", {})
+        expected_frozen_thr = spark_streaming.model_metadata.get("frozen_threshold")
+
+        if (
+            spark_streaming.model is not None
+            and spark_streaming.model_version == "tfidf-v1"
+            and spark_streaming.AI_THRESHOLD == expected_frozen_thr
+            and "[[" not in wiki_rec.get("after_clean_text", "[[")
+            and "<ref" not in wiki_rec.get("after_clean_text", "<ref")
+            and "Category" not in wiki_rec.get("after_clean_text", "Category")
+            and wiki_rec.get("user") == "EditorA"
+            and wiki_rec.get("comment") == "Clarified lead sentence"
+            and wiki_rec.get("ai_score") is not None
+            and wiki_rec.get("high_score") is False
+            and isinstance(wiki_rec.get("explanation"), dict)
+            and wiki_rec.get("oov_rate") is not None
+            and markup_rec.get("skip_reason") == "no_clean_prose"
+            and markup_rec.get("ai_score") is None
+            and markup_rec.get("high_score") is None
+            and short_rec.get("skip_reason") == "too_short_after_cleaning"
+            and short_rec.get("ai_score") is None
+            and ml_batch_metrics.get("unscorable_after_cleaning") == 2
+            and ml_batch_metrics.get("model_version") == "tfidf-v1"
+            and ml_batch_metrics.get("threshold") == expected_frozen_thr
+        ):
+            print(
+                f"PASS: portable tfidf-v1 loaded frozen_threshold={expected_frozen_thr}, cleaned wikitext, "
+                "attached explanation+oov_rate, and skipped markup-only/too-short edits"
+            )
+            passed += 1
+        else:
+            print("FAIL: Test 16 portable ML wiring / cleaning / skip check failed")
+            print("  wiki_rec  :", wiki_rec)
+            print("  markup_rec:", markup_rec)
+            print("  short_rec :", short_rec)
+            print("  metrics   :", ml_batch_metrics)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 17: Live drift summary (latest_drift.json) & bot anomaly flagging
+        # ------------------------------------------------------------
+        print("\n=== Test 17: Live drift summary and high-scoring bot anomaly alerts ===")
+
+        drift_test_dir = os.path.join(current_dir, "_tmp_test_drift")
+        if os.path.exists(drift_test_dir):
+            shutil.rmtree(drift_test_dir)
+        os.makedirs(drift_test_dir, exist_ok=True)
+
+        # AI-style prose submitted by a bot account to trigger a routine-bot anomaly example
+        bot_ai_style_rev = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "bot-anom-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Alpine_Heritage",
+            "namespace": 0,
+            "timestamp": 1767276180,
+            "bot": True,
+            "user": "StyleBot",
+            "comment": "Automated stylistic summary",
+            "old_revision": 8400,
+            "new_revision": 8401,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 10,
+            "added_words": 35,
+            "size_band": "25–74",
+            "before": "The town sits near a lake and has an old bridge.",
+            "after": (
+                "Alpine Heritage stands as a notable and significant testament to the region's "
+                "enduring legacy, including renowned traditions such as seasonal festivals that "
+                "continue to enrich diverse communities with unique cultural milestones and "
+                "lasting regional impact."
+            ),
+        })
+
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(drift_test_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(drift_test_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(drift_test_dir, "window_metrics")
+
+            drift_rev_df = spark_streaming.parse_revisions(
+                spark.createDataFrame([(bot_ai_style_rev,)], ["value"])
+            )
+            spark_streaming.score_revisions(drift_rev_df, batch_id=0)
+
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_drift.json"), "r", encoding="utf-8") as f:
+                drift_doc = json.load(f)
+            with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
+                drift_batch_metrics = json.loads(f.readline())
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(drift_test_dir):
+                shutil.rmtree(drift_test_dir)
+
+        bot_anoms = drift_doc.get("high_scoring_bot_anomalies", [])
+        if (
+            drift_doc.get("model_version") == "tfidf-v1"
+            and drift_doc.get("live_scored_count") == 1
+            and drift_doc.get("baseline_human_mean_score") is not None
+            and drift_doc.get("baseline_oov_rate") is not None
+            and drift_doc.get("high_scoring_bot_anomaly_count") == 1
+            and len(bot_anoms) == 1
+            and bot_anoms[0].get("user") == "StyleBot"
+            and isinstance(bot_anoms[0].get("explanation"), dict)
+            and drift_batch_metrics.get("bot_high_score") == 1
+        ):
+            print(
+                f"PASS: latest_drift.json tracked live score/OOV vs baseline and flagged StyleBot anomaly "
+                f"(score={bot_anoms[0]['ai_score']})"
+            )
+            passed += 1
+        else:
+            print("FAIL: Test 17 drift summary / bot anomaly check failed")
+            print("  drift_doc:", drift_doc)
+            print("  batch_metrics:", drift_batch_metrics)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 18: Low-prose batch closes score windows + legacy offset timestamp resilience
+        # ------------------------------------------------------------
+        print("\n=== Test 18: Low-prose batch closes score windows and legacy timestamp parsing ===")
+
+        low_prose_dir = os.path.join(current_dir, "_tmp_test_low_prose")
+        if os.path.exists(low_prose_dir):
+            shutil.rmtree(low_prose_dir)
+        os.makedirs(low_prose_dir, exist_ok=True)
+
+        rev_prose_1402 = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "lp-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Fixture_Lake",
+            "namespace": 0,
+            "timestamp": 1767276120,  # 14:02 UTC -> window [14:00, 14:05)
+            "bot": False,
+            "old_revision": 8500,
+            "new_revision": 8501,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 0,
+            "added_words": 12,
+            "size_band": "8–24",
+            "before": "The lake lies below the village.",
+            "after": "The lake lies below the northern village and freezes during winter months.",
+        })
+        # Batch 1 has 0 usable prose diffs (size_band=None) at 14:25 UTC (> 15 min past 14:05)
+        rev_non_prose_1425 = json.dumps({
+            "schema_version": 1,
+            "source": "replay",
+            "event_id": "lp-2",
+            "server_name": "en.wikipedia.org",
+            "title": "Tiny_Typo_Page",
+            "namespace": 0,
+            "timestamp": 1767277500,  # 14:25 UTC
+            "bot": True,
+            "old_revision": 8600,
+            "new_revision": 8601,
+            "status": "fetched",
+            "error": None,
+            "removed_words": 1,
+            "added_words": 1,
+            "size_band": None,
+            "before": "2020",
+            "after": "2021",
+        })
+
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(low_prose_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(low_prose_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(low_prose_dir, "window_metrics")
+
+            df_b0 = spark_streaming.parse_revisions(spark.createDataFrame([(rev_prose_1402,)], ["value"]))
+            spark_streaming.score_revisions(df_b0, batch_id=0)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                wins_after_b0 = json.load(f)
+
+            df_b1 = spark_streaming.parse_revisions(spark.createDataFrame([(rev_non_prose_1425,)], ["value"]))
+            spark_streaming.score_revisions(df_b1, batch_id=1)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                wins_after_b1 = json.load(f)
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(low_prose_dir):
+                shutil.rmtree(low_prose_dir)
+
+        legacy_dt = spark_streaming.parse_utc_timestamp("2026-01-01T15:00:00.000+01:00")
+        bad_dt = spark_streaming.parse_utc_timestamp("NOT_A_TIMESTAMP")
+
+        if (
+            len(wins_after_b0) == 1
+            and wins_after_b0[0]["status"] == "provisional"
+            and wins_after_b0[0]["threshold"] == spark_streaming.AI_THRESHOLD
+            and len(wins_after_b1) == 1
+            and wins_after_b1[0]["status"] == "closed"
+            and legacy_dt is not None
+            and legacy_dt.strftime("%Y-%m-%dT%H:%M:%SZ") == "2026-01-01T14:00:00Z"
+            and bad_dt is None
+        ):
+            print("PASS: low-prose batch closed expired score window, threshold tracked, and legacy timestamps parsed safely")
+            passed += 1
+        else:
+            print("FAIL: Test 18 low-prose closure or timestamp parsing failed")
+            print("  wins_after_b0:", wins_after_b0)
+            print("  wins_after_b1:", wins_after_b1)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 19: Malformed REVISIONS_TOPIC DLQ and per-bot stage_counts.jsonl
+        # ------------------------------------------------------------
+        print("\n=== Test 19: Malformed revisions DLQ and per-bot stage counts ===")
+
+        dlq_rev_dir = os.path.join(current_dir, "_tmp_test_rev_dlq")
+        if os.path.exists(dlq_rev_dir):
+            shutil.rmtree(dlq_rev_dir)
+        os.makedirs(dlq_rev_dir, exist_ok=True)
+
+        bad_rev_json = "NOT_VALID_REV_JSON"
+        missing_rev_id = json.dumps({"event_id": "rev-no-id", "timestamp": 1767276120})
+        missing_rev_ts = json.dumps({"event_id": "rev-no-ts", "new_revision": 999, "timestamp": 0})
+
+        valid_bot_raw = json.dumps({
+            "meta": {"id": "vb-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 301,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": True,
+            "title": "Bot_Page",
+            "revision": {"old": 1, "new": 2},
+        })
+        valid_human_raw = json.dumps({
+            "meta": {"id": "vh-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 302,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Human_Page",
+            "revision": {"old": 2, "new": 3},
+        })
+        valid_unknown_raw = json.dumps({
+            "meta": {"id": "vu-1", "dt": "2026-01-01T14:02:00+00:00"},
+            "id": 303,
+            "timestamp": 1767276120,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": None,
+            "title": "Unknown_Bot_Page",
+            "revision": {"old": 3, "new": 4},
+        })
+
+        try:
+            spark_streaming.INVALID_DIR = os.path.join(dlq_rev_dir, "invalid_events")
+            spark_streaming.STAGE_COUNTS_FILE = os.path.join(dlq_rev_dir, "stage_counts.jsonl")
+
+            rev_chk_df = spark_streaming.parse_revisions_checked(
+                spark.createDataFrame([(bad_rev_json,), (missing_rev_id,), (missing_rev_ts,)], ["value"])
+            )
+            spark_streaming.save_invalid_revisions(rev_chk_df.filter(col("rev_error").isNotNull()), batch_id=0)
+
+            bad_rev_out = []
+            with open(os.path.join(spark_streaming.INVALID_DIR, "invalid_revisions_batch_0.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        bad_rev_out.append(json.loads(line))
+
+            raw_bot_df = spark_streaming.validate_raw_events(
+                spark_streaming.parse_raw_events(
+                    spark.createDataFrame([(valid_bot_raw,), (valid_human_raw,), (valid_unknown_raw,)], ["raw_value"])
+                )
+            )
+            spark_streaming.save_invalid(raw_bot_df, batch_id=0)
+            with open(spark_streaming.STAGE_COUNTS_FILE, "r", encoding="utf-8") as f:
+                per_bot_stage = json.loads(f.readline())
+        finally:
+            spark_streaming.INVALID_DIR = old_invalid_dir
+            spark_streaming.STAGE_COUNTS_FILE = old_stage_file
+            if os.path.exists(dlq_rev_dir):
+                shutil.rmtree(dlq_rev_dir)
+
+        rev_err_set = set(r["error"] for r in bad_rev_out)
+        if (
+            len(bad_rev_out) == 3
+            and "invalid revision JSON" in rev_err_set
+            and "missing event_id or new_revision" in rev_err_set
+            and "missing or invalid revision timestamp" in rev_err_set
+            and per_bot_stage.get("valid_enwiki_edits") == 3
+            and per_bot_stage.get("valid_enwiki_bot") == 1
+            and per_bot_stage.get("valid_enwiki_human") == 1
+            and per_bot_stage.get("valid_enwiki_unknown") == 1
+        ):
+            print("PASS: malformed revisions routed to invalid_revisions DLQ and stage_counts broke down bot/human/unknown")
+            passed += 1
+        else:
+            print("FAIL: Test 19 malformed revision DLQ or per-bot stage_counts failed")
+            print("  bad_rev_out  :", bad_rev_out)
+            print("  per_bot_stage:", per_bot_stage)
+            failed += 1
+
+        # ------------------------------------------------------------
         # Final summary
         # ------------------------------------------------------------
         print(f"\nDone: {passed} passed, {failed} failed.")
