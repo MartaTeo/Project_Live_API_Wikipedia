@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from datetime import datetime, timezone
 from html import escape
@@ -91,6 +92,42 @@ def interpretation_key(items, note=None, title="Interpretation key"):
     )
 
 
+def filter_legend():
+    st.markdown(
+        '<div class="filter-legend"><div class="filter-guide">'
+        '<strong>Editor flags</strong><ul>'
+        '<li><span class="revision-tag tag-editor">Bot-marked</span> Wikipedia identifies this action as automated.</li>'
+        '<li><span class="revision-tag tag-editor">Unflagged</span> Wikipedia records the bot flag as “No”. The edit may come from a person or an unflagged automated account.</li>'
+        '<li><span class="revision-tag tag-editor">Unknown</span> The event has no usable bot flag.</li>'
+        '</ul><small>These flags describe reported automation. AI authorship remains unknown.</small></div>'
+        '<div class="filter-guide"><strong>Size of the text change</strong><ul>'
+        '<li><span class="revision-tag tag-size">8–24</span> Small edit: 8 to 24 changed prose words.</li>'
+        '<li><span class="revision-tag tag-size">25–74</span> Medium edit: 25 to 74 changed prose words.</li>'
+        '<li><span class="revision-tag tag-size">75+</span> Large edit: 75 or more changed prose words.</li>'
+        '</ul><small>Size is based on ordinary article text, after filtering common wiki markup. For example, 12 words removed and 20 added counts as 20 words (8–24). Changes below eight words are excluded from this sample.</small></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def revision_readout(row):
+    readings = []
+    for label, score_key, threshold_key in (("Track A", "ai_score", "threshold"),
+                                             ("Track B", "diff_score", "diff_threshold")):
+        score, threshold = row.get(score_key), row.get(threshold_key)
+        if score is None:
+            readings.append((label, "Score unavailable for this revision."))
+        elif threshold is None:
+            readings.append((label, f"Score {number(score)}. No decision threshold was supplied."))
+        else:
+            relation = "at or above" if score >= threshold else "below"
+            readings.append((label, f"{number(score)} is {relation} its {number(threshold, 2)} threshold."))
+    if row.get("ai_score") is not None and row.get("diff_score") is not None:
+        note = "The tracks test different signals. Compare their individual decision thresholds and feature contributions."
+    else:
+        note = "Only available scores can support an interpretation of this revision."
+    interpretation_key(readings, note, title="Reading this revision")
+
+
 def score_card(column, title, score, threshold, high, version, tone):
     with column:
         with st.container(key=f"model-score-{tone}"):
@@ -106,7 +143,7 @@ def score_card(column, title, score, threshold, high, version, tone):
                 position = max(0, min(100, 100 * threshold))
                 marker = f'<span class="score-threshold" style="left:{position}%"></span>'
             if high is True:
-                status, state = "Above threshold", "above"
+                status, state = "At or above threshold", "above"
             elif high is False:
                 status, state = "Below threshold", "below"
             else:
@@ -133,12 +170,31 @@ def explanation(value):
         "top_structural_features": "Structural features", "ai_leaning_added_terms": "AI-leaning added terms",
         "human_leaning_added_terms": "Human-leaning added terms",
     }
+    weights = []
+    for entries in value.values():
+        if isinstance(entries, list):
+            for item in entries:
+                weight = item[1] if isinstance(item, (list, tuple)) and len(item) == 2 else item.get("contribution") if isinstance(item, dict) else None
+                if isinstance(weight, (int, float)) and math.isfinite(weight):
+                    weights.append(abs(weight))
+    scale = max(weights, default=0) or 1
     for label, entries in value.items():
         if not entries:
             continue
         st.markdown(f"**{labels.get(label, label.replace('_', ' ').capitalize())}**")
-        if isinstance(entries, list) and all(isinstance(item, (list, tuple)) and len(item) == 2 for item in entries):
-            table([{"Feature": term, "Contribution": weight} for term, weight in entries])
+        if isinstance(entries, list) and all(isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], (int, float)) and math.isfinite(item[1]) for item in entries):
+            bars = []
+            for feature, weight in entries:
+                width = abs(weight) / scale * 100
+                tone = "positive" if weight >= 0 else "negative"
+                bars.append(
+                    f'<div class="contribution-row"><span class="contribution-term">{escape(str(feature))}</span>'
+                    f'<span class="contribution-track"><span class="contribution-fill {tone}" style="width:{width}%"></span></span>'
+                    f'<span class="contribution-value">{weight:+.4f}</span></div>'
+                )
+            st.markdown(f'<div class="contribution-list">{"".join(bars)}</div>', unsafe_allow_html=True)
+            with st.expander("Contribution values"):
+                table([{"Feature": term, "Contribution": weight} for term, weight in entries])
         elif isinstance(entries, list) and all(isinstance(item, dict) for item in entries):
             table(entries)
         else:
@@ -147,12 +203,6 @@ def explanation(value):
 
 def show_scores(rows):
     section_heading("01", "Scored Wikipedia revisions")
-    interpretation_key((
-        ("Stored revisions", "Prose candidate records kept by Spark after score-key deduplication, including unavailable scores."),
-        ("Scored counts", "Revisions with an available score for each model, before dashboard filters."),
-        ("Editor flag", "Bot-marked means flagged as automated by Wikimedia. Unflagged includes ordinary accounts and undisclosed automation."),
-        ("Size band", "The greater of added and removed prose-word counts in the full revision comparison."),
-    ))
     if not rows:
         st.info("Waiting for sampled revisions from Spark.")
         return
@@ -161,9 +211,15 @@ def show_scores(rows):
         a.metric("Stored revisions", f"{len(rows):,}")
         b.metric("Track A scored", f"{sum(row.get('ai_score') is not None for row in rows):,}")
         c.metric("Track B scored", f"{sum(row.get('diff_score') is not None for row in rows):,}")
+    interpretation_key((
+        ("Stored revisions", "Text changes collected and retained by the streaming system."),
+        ("Scored revisions", "Text changes for which a machine-learning model produced a score."),
+        ("Live / replay", "Live records arrive from Wikipedia. Replay records come from a saved or synthetic test sample."),
+    ))
     left, right = st.columns(2)
     groups = left.multiselect("Editor flag", GROUPS, default=GROUPS, key="score_groups")
     bands = right.multiselect("Size bands", BANDS, default=BANDS, key="score_bands")
+    filter_legend()
     rows = [row for row in rows if actor(row.get("bot")) in groups and row.get("size_band") in bands]
     rows.sort(key=lambda row: row.get("event_ts") or "", reverse=True)
     if not rows:
@@ -211,6 +267,7 @@ def show_scores(rows):
                    row.get("high_score"), row.get("model_version"), "violet")
         score_card(b, "Track B · revision", row.get("diff_score"), row.get("diff_threshold"),
                    row.get("diff_high_score"), row.get("diff_model_version"), "teal")
+        revision_readout(row)
         a, b, c = st.columns(3)
         a.metric("Removed prose words", number(row.get("removed_words"), 0), help="Estimated prose words removed or replaced in the full comparison.")
         b.metric("Added prose words", number(row.get("added_words"), 0), help="Estimated prose words added or replacing old text in the full comparison.")
@@ -236,7 +293,7 @@ def show_scores(rows):
         ("Positive contribution (+)", "A word or feature pushes the model toward its AI-like class."),
         ("Negative contribution (−)", "A word or feature pushes the model toward its human-like class."),
         ("Magnitude and value", "Larger absolute contributions have more influence on the model logit. Structural value reports the measured feature itself."),
-    ), "Contributions use log-odds units. Individual probability changes depend on the complete model score.", title="Reading the model explanations")
+    ), "Bar lengths show absolute contribution on a shared scale within each model explanation. Purple raises the AI-like score and green lowers it. Values use log-odds units.", title="Reading the model explanations")
     a, b = st.columns(2)
     with a:
         st.markdown("#### Track A · word contributions")
@@ -272,13 +329,13 @@ def window_chart(rows, field, title, score=False):
     frame = pd.DataFrame(rows)
     axis = alt.Axis(format=".0%") if field == "high_score_share" else alt.Axis(format=".1f") if score else alt.Axis(format="d", tickMinStep=1)
     y = alt.Y(f"{field}:Q", title=title, axis=axis, scale=alt.Scale(domain=[0, 1]) if score else alt.Scale(zero=True))
-    tooltips = [alt.Tooltip("start:T", title="Window start (UTC)"), alt.Tooltip("end:T", title="Window end (UTC)"),
+    tooltips = [alt.Tooltip("start:N", title="Window start (UTC)"), alt.Tooltip("end:N", title="Window end (UTC)"),
                 alt.Tooltip("editor:N", title="Editor flag"), alt.Tooltip("status:N", title="Status"),
                 alt.Tooltip(f"{field}:Q", title=title, format=".3f" if score else ",.0f")]
     if "scored_count" in frame.columns:
         tooltips.append(alt.Tooltip("scored_count:Q", title="Scored revisions"))
     chart = alt.Chart(frame).mark_line(point=alt.OverlayMarkDef(filled=True, size=48), strokeWidth=2.6).encode(
-        x=alt.X("start:T", title="Event time (UTC)", scale=alt.Scale(type="utc")), y=y,
+        x=alt.X("start:T", title="Event time (UTC)", scale=alt.Scale(type="utc"), axis=alt.Axis(tickCount=6)), y=y,
         color=alt.Color("editor:N", title="Editor flag", scale=alt.Scale(domain=list(GROUPS), range=list(COLORS))),
         strokeDash=alt.StrokeDash("status:N", title="Window status"), tooltip=tooltips,
     ).properties(height=240)
@@ -304,6 +361,7 @@ def show_score_windows(rows):
     thresholds = sorted({row.get("threshold") for row in versions if row.get("threshold") is not None})
     threshold = b.selectbox("Threshold", thresholds or [None], format_func=lambda value: number(value, 2))
     band = c.selectbox("Size band", BANDS)
+    filter_legend()
     rows = [row for row in versions if row.get("threshold") == threshold and row.get("size_band") == band]
     for row in rows:
         if "avg_ai_score" not in row:
@@ -509,6 +567,18 @@ def show_benchmarks(text, diff):
             a, b = st.columns(2)
             a.metric("Track B ROC AUC", number(track_b.get("roc_auc")))
             b.metric("Track A ROC AUC", number(track_a.get("roc_auc")))
+            if track_a.get("roc_auc") is not None and track_b.get("roc_auc") is not None:
+                aucs = pd.DataFrame([{"Track": "Track A", "AUC": track_a["roc_auc"]},
+                                     {"Track": "Track B", "AUC": track_b["roc_auc"]}])
+                bars = alt.Chart(aucs).mark_bar(cornerRadiusEnd=6, size=20).encode(
+                    y=alt.Y("Track:N", title=None, sort=["Track A", "Track B"]),
+                    x=alt.X("AUC:Q", title="ROC AUC", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(tickCount=6)),
+                    color=alt.Color("Track:N", scale=alt.Scale(domain=["Track A", "Track B"], range=["#9270d3", "#62a78b"]), legend=None),
+                    tooltip=["Track:N", alt.Tooltip("AUC:Q", format=".3f")],
+                )
+                reference = alt.Chart(pd.DataFrame([{"Chance": 0.5}])).mark_rule(color="#867b9d", strokeDash=[4, 4]).encode(x=alt.X("Chance:Q", title=None))
+                display_chart((bars + reference).properties(height=92))
+                st.caption("The dashed line marks chance-level ranking (AUC 0.5). Both bars use the same WETBench test set and scale.")
             table([benchmark_row("Track B · diff-v1", diff, track_b), benchmark_row("Track A · tfidf-v1", text, track_a)])
             st.caption("WETBench compares both tracks on the same aligned human and LLM neutrality edits. Track B was trained for these changes. Track A transfers its text-only GEN model to this task.")
         else:
@@ -535,9 +605,15 @@ st.markdown("""
     background:radial-gradient(ellipse at 92% -16%,#e5dafb 0%,transparent 58%),linear-gradient(120deg,#fff 3%,#f3edff 100%);
     margin-bottom:.2rem; padding:1.35rem 1.55rem; border-color:#dcd2ef;
 }
-.st-key-hero h1 {color:#261b39; font-size:clamp(1.85rem,3.2vw,2.7rem); line-height:1.15; letter-spacing:-.045em;}
+.st-key-hero h1 {color:#261b39; font-size:clamp(1.85rem,3.2vw,2.7rem); line-height:1.15; letter-spacing:-.045em; padding:.15rem 0 .25rem;}
 .st-key-hero p {color:#4c4668; max-width:86ch; font-size:1rem; line-height:1.62;}
 .hero-kicker {display:inline-block; padding:.3rem .75rem; border-radius:999px; background:#ede9fe; color:#5b21b6; font-weight:700; font-size:.78rem; border:1px solid #dfd5f7;}
+.pipeline-map {display:flex; align-items:center; flex-wrap:wrap; gap:.4rem; margin:.1rem 0 .3rem;}
+.pipeline-node {display:grid; gap:.16rem; padding:.48rem .7rem; border:1px solid #e4dbf3; border-radius:10px; background:rgba(255,255,255,.82); flex:1 1 7rem; min-width:0;}
+.pipeline-node strong {font-size:.8rem; color:#46386a; font-weight:700;}
+.pipeline-node small {font-size:.69rem; color:#716881; line-height:1.32;}
+.pipeline-node:last-child {background:#e8f4eb; border-color:#d0e7d6;}
+.pipeline-arrow {color:#9e87cd; font-size:1.06rem; font-weight:600; flex:none;}
 .st-key-feed-status {padding:.8rem 1.15rem 1.1rem;}
 .feed-grid {display:grid; grid-template-columns:1.25fr 1fr; gap:1rem; align-items:center;}
 .feed-item {display:grid; gap:.3rem; min-width:0;}
@@ -562,17 +638,24 @@ st.markdown("""
 .section-label {display:flex; align-items:center; gap:.7rem; margin:.2rem 0 .78rem;}
 .section-number {display:inline-grid; place-items:center; width:2rem; height:2rem; flex:none; border-radius:11px; background:#eee8fb; color:#5b21b6; font-weight:750; font-size:.88rem; border:1px solid #e4daf6;}
 .section-title {min-width:0; flex:1; color:#261b39; font-size:clamp(1.1rem,2vw,1.44rem); font-weight:700; line-height:1.22;}
-.interpretation-key {background:linear-gradient(120deg,#f9f7fe,#fdfcff); border:1px solid #e6dff2; border-radius:12px; padding:.78rem .9rem;}
+.interpretation-key {background:linear-gradient(120deg,#f7f3ff,#fdfcff); border:1px solid #e6dff2; border-left:3px solid #b6a0dd; border-radius:12px; padding:.68rem .82rem; margin-bottom:.45rem;}
 .key-title {display:flex; align-items:center; gap:.45rem; color:#5b4590; font-size:.8rem; font-weight:750; margin:0 0 .58rem;}
 .key-title::before {content:""; width:.22rem; height:.85rem; border-radius:4px; background:#a78bda; flex:none;}
 .key-grid {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.55rem;}
-.key-item {display:grid; align-content:start; gap:.24rem; border:1px solid #ebe5f5; border-radius:8px; padding:.56rem .65rem; background:rgba(255,255,255,.82);}
+.key-item {display:grid; align-content:start; gap:.22rem; border:1px solid #ebe5f5; border-radius:9px; padding:.45rem .6rem; background:rgba(255,255,255,.86);}
 .key-item strong {font-size:.77rem; font-weight:700; color:#46386a; line-height:1.35;}
 .key-item span {font-size:.75rem; color:#625a73; line-height:1.48;}
 .key-note {font-size:.74rem; line-height:1.5; color:#625a73; margin-top:.66rem; padding-top:.56rem; border-top:1px solid #e8e1f3;}
 .revision-meta {display:flex; align-items:center; flex-wrap:wrap; gap:.45rem; margin:.05rem 0 .2rem;}
 .revision-time {color:#716881; font-size:.79rem; margin-right:.25rem; font-variant-numeric:tabular-nums;}
 .revision-tag, .score-indicator {display:inline-flex; align-items:center; border-radius:7px; padding:.24rem .55rem; font-size:.75rem; font-weight:650; border:1px solid transparent;}
+.filter-legend {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.7rem; margin-bottom:.45rem;}
+.filter-guide {background:#fff; border:1px solid #e6e1ee; border-radius:11px; padding:.7rem .85rem; color:#514962; font-size:.8rem; line-height:1.55;}
+.filter-guide > strong {color:#46386a; font-size:.85rem;}
+.filter-guide ul {list-style:none; margin:.48rem 0; padding:0; display:grid; gap:.3rem;}
+.filter-guide li {font-size:.77rem; line-height:1.5;}
+.filter-guide .revision-tag {margin-right:.25rem; padding:.13rem .38rem;}
+.filter-guide small {display:block; color:#716881; font-size:.72rem;}
 .tag-editor, .score-below {background:#e2f2dc; color:#355b39; border-color:#c9e4c3;}
 .tag-size, .score-above {background:#f9edc9; color:#725b27; border-color:#efdfa8;}
 .tag-source, .score-unavailable {background:#ede9f7; color:#625477; border-color:#e1daee;}
@@ -589,6 +672,14 @@ st.markdown("""
 .st-key-revision-before {background:#f7f4fd; border:1px solid #e5dcf4; border-left:3px solid #b9a2e3;}
 .st-key-revision-after {background:#f2f8f3; border:1px solid #dcebe1; border-left:3px solid #8bc4a7;}
 .st-key-revision-before p, .st-key-revision-after p {letter-spacing:.005em;}
+.contribution-list {display:grid; gap:.55rem; padding:.65rem .8rem; background:#fff; border:1px solid #e5dfef; border-radius:11px;}
+.contribution-row {display:grid; grid-template-columns:minmax(5rem,1fr) minmax(3rem,1.3fr) 4.1rem; align-items:center; gap:.7rem;}
+.contribution-term {color:#373047; font-size:.82rem; overflow-wrap:anywhere;}
+.contribution-track {height:.48rem; background:#f0edf5; border-radius:999px; overflow:hidden;}
+.contribution-fill {display:block; height:100%; border-radius:999px;}
+.contribution-fill.positive {background:linear-gradient(90deg,#c7b5ee,#8965d4);}
+.contribution-fill.negative {background:linear-gradient(90deg,#c1dfc8,#55a17a);}
+.contribution-value {font-size:.76rem; text-align:right; color:#514962; font-variant-numeric:tabular-nums;}
 [data-testid="stMultiSelect"] :is([data-tag], [data-baseweb="tag"]) {
     background:#e2f2dc !important; color:#355b39 !important; border:1px solid #c9e4c3;
 }
@@ -613,6 +704,10 @@ st.markdown("""
     .st-key-benchmark-gen, .st-key-benchmark-mixset, .st-key-benchmark-wetbench {padding:.8rem;}
     .feed-grid {grid-template-columns:1fr; gap:.65rem;}
     .key-grid {grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));}
+    .filter-legend {grid-template-columns:1fr;}
+    .pipeline-arrow {display:none;}
+    .pipeline-node {flex:1 1 7rem;}
+    .contribution-row {grid-template-columns:minmax(3rem,1fr) minmax(2rem,1fr) 3.7rem; gap:.4rem;}
 }
 </style>
 """, unsafe_allow_html=True)
@@ -621,9 +716,17 @@ with st.container(key="hero"):
     st.markdown('<span class="hero-kicker">Step 4 · Streaming ML</span>', unsafe_allow_html=True)
     st.title("Wikipedia Revision Analysis and Machine Learning")
     st.markdown(
-        "This dashboard compares the language and structure of sampled English Wikipedia revisions. "
-        "**Track A** scores the resulting prose, while **Track B** examines the changes between revisions. "
-        "The streaming metrics follow Wikipedia edits from Kafka ingestion through Spark processing and model scoring."
+        "Explore sampled English Wikipedia revisions, compare **text-based** and **revision-based** model scores, "
+        "and follow editing activity through the streaming pipeline."
+    )
+    st.markdown(
+        '<div class="pipeline-map" aria-label="Streaming architecture">'
+        '<div class="pipeline-node"><strong>Wikimedia</strong><small>Recent changes</small></div><span class="pipeline-arrow" aria-hidden="true">→</span>'
+        '<div class="pipeline-node"><strong>Kafka</strong><small>Raw events + revision retrieval</small></div><span class="pipeline-arrow" aria-hidden="true">→</span>'
+        '<div class="pipeline-node"><strong>Spark</strong><small>Validation + event-time windows</small></div><span class="pipeline-arrow" aria-hidden="true">→</span>'
+        '<div class="pipeline-node"><strong>ML inference</strong><small>Track A + Track B scores</small></div><span class="pipeline-arrow" aria-hidden="true">→</span>'
+        '<div class="pipeline-node"><strong>Dashboard</strong><small>Results + explanations</small></div></div>',
+        unsafe_allow_html=True,
     )
 
 output_path = Path(st.sidebar.text_input("Spark output folder", value=os.getenv("OUTPUT_BASE", "output"))).expanduser()
