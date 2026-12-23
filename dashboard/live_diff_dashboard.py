@@ -1,16 +1,19 @@
 import json
 import os
+import sys
 import threading
 import time
 from collections import Counter, OrderedDict, deque
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from urllib.parse import quote, urlencode
 
 import streamlit as st
 
-from page_activity import EDITION_MINUTES, PATTERNS, PageActivity
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dashboard.page_activity import EDITION_MINUTES, PATTERNS, PageActivity
 from pilot_diff import BANDS, GROUPS, STREAM, enrich
 
 LABELS = dict(zip(GROUPS, ("Bot-marked", "Unflagged")))

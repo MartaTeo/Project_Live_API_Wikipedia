@@ -2,6 +2,7 @@ import json
 import time
 import urllib.request
 from collections import Counter, deque
+from html import escape
 import streamlit as st
 
 st.set_page_config(page_title="Wikipedia Live Pulse", layout="wide")
@@ -353,14 +354,6 @@ with urllib.request.urlopen(req, timeout=30) as resp:
                     top_deletions = top_deletions[:3]
 
         ts = e.get("meta", {}).get("dt", "")[11:19]
-        wiki = e.get("server_name", "")
-        title = e.get("title", "")
-        if wiki:
-            parts = wiki.split(".")
-            code = parts[1] if parts[0] == "www" and len(parts) > 1 else parts[0]
-            if code not in {"commons", "wikidata", "meta", "species", "incubator", "mediawiki"}:
-                lang = LANG_NAMES.get(code, code.upper())
-                lang_events.append((time.time(), lang, actor))
         recent_events.appendleft(f"[{ts}] {wiki:<20} | {actor:<5} | {etype:<10} | {title}")
 
         now = time.time()
@@ -446,8 +439,8 @@ with urllib.request.urlopen(req, timeout=30) as resp:
                         unsafe_allow_html=True,
                     )
                 with ea3:
-                    add_html = "".join(f'<div style="font-size:0.8rem;margin-bottom:0.2rem;"><b>+{d:,}B</b> &bull; {w} &bull; {t[:28]}</div>' for d, w, t, _ in top_additions) or '<div style="font-size:0.8rem;color:#64607a;">None yet</div>'
-                    del_html = "".join(f'<div style="font-size:0.8rem;margin-bottom:0.2rem;"><b>{d:,}B</b> &bull; {w} &bull; {t[:28]}</div>' for d, w, t, _ in top_deletions) or '<div style="font-size:0.8rem;color:#64607a;">None yet</div>'
+                    add_html = "".join(f'<div style="font-size:0.8rem;margin-bottom:0.2rem;"><b>+{d:,}B</b> &bull; {escape(w)} &bull; {escape(t[:28])}</div>' for d, w, t, _ in top_additions) or '<div style="font-size:0.8rem;color:#64607a;">None yet</div>'
+                    del_html = "".join(f'<div style="font-size:0.8rem;margin-bottom:0.2rem;"><b>{d:,}B</b> &bull; {escape(w)} &bull; {escape(t[:28])}</div>' for d, w, t, _ in top_deletions) or '<div style="font-size:0.8rem;color:#64607a;">None yet</div>'
                     st.markdown(
                         f'<div class="card-box">'
                         f'  <div style="font-weight:700;margin-bottom:0.35rem;">Largest Additions</div>{add_html}'
