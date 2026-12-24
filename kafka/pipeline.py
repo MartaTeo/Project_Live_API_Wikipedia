@@ -2,11 +2,13 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import signal
 import sys
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -16,7 +18,7 @@ from urllib.request import Request, urlopen
 from confluent_kafka import Consumer, KafkaError, KafkaException, Producer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from pilot_diff import STREAM, enrich
+from pilot_diff import BANDS, STREAM, enrich, retry_after_seconds
 
 RAW = "wiki.recentchange.raw.v1"
 REVISIONS = "wiki.recentchange.revisions.v1"
@@ -25,10 +27,25 @@ REPLAY_REVISIONS = "wiki.replay.revisions.v1"
 CONTACT = "https://github.com/MartaTeo/Project_Live_API_Wikipedia"
 WIKI_HOST = re.compile(r"(?!www\.|test\.|test2\.|nostalgia\.|nost\.|sep11\.|ten\.)[a-z0-9-]+\.wikipedia\.org\Z")
 LOGGER = logging.getLogger("wikipedia-kafka")
+MAX_UNIX_TIMESTAMP = 4102444800
+MAX_REVISION_ID = 2**63 - 1
 
 
 def json_bytes(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def decode_json(value):
+    decoded = json.loads(value)
+    json_bytes(decoded)
+    return decoded
+
+
+def decode_event(value):
+    event = decode_json(value)
+    if not isinstance(event, dict):
+        raise ValueError("Expected a JSON object")
+    return event
 
 
 def event_identity(event):
@@ -44,11 +61,11 @@ def event_identity(event):
 def event_key(event):
     host = event["server_name"]
     title = event.get("title")
-    if not isinstance(title, str) or not title.strip():
+    title = " ".join(title.replace("_", " ").split()) if isinstance(title, str) else ""
+    if not title:
         return f"{host}|event|{event_identity(event)}".encode("utf-8")
     namespace = event.get("namespace")
     namespace = namespace if type(namespace) is int else "unknown"
-    title = " ".join(title.replace("_", " ").split())
     return f"{host}|{namespace}|{title}".encode("utf-8")
 
 
@@ -63,7 +80,7 @@ def wikipedia_event(event):
 
 def event_time_ms(event):
     timestamp = event.get("timestamp")
-    return timestamp * 1000 if type(timestamp) is int and timestamp > 0 else None
+    return timestamp * 1000 if type(timestamp) is int and 0 < timestamp < MAX_UNIX_TIMESTAMP else None
 
 
 class DeliveryTimeout(RuntimeError):
@@ -98,16 +115,18 @@ class Publisher:
 
 def event_stream(response):
     event_type, identifier, data = "message", None, []
-    for raw in response:
+    for index, raw in enumerate(response):
         line = raw.decode("utf-8").rstrip("\r\n")
+        if index == 0:
+            line = line.removeprefix("\ufeff")
         if not line:
             if data:
-                yield event_type, identifier, "\n".join(data)
+                yield event_type or "message", identifier, "\n".join(data)
+            elif identifier is not None:
+                yield "cursor", identifier, ""
             event_type, identifier, data = "message", None, []
             continue
-        field, separator, value = line.partition(":")
-        if not separator:
-            continue
+        field, _, value = line.partition(":")
         value = value.removeprefix(" ")
         if field == "event":
             event_type = value
@@ -118,8 +137,6 @@ def event_stream(response):
 
 
 def save_cursor(path, identifier):
-    if not identifier:
-        return
     staging = path.with_suffix(".tmp")
     staging.write_text(identifier, encoding="utf-8")
     staging.replace(path)
@@ -128,8 +145,9 @@ def save_cursor(path, identifier):
 def ingest(args):
     publisher = Publisher(args.bootstrap)
     args.cursor.parent.mkdir(parents=True, exist_ok=True)
-    cursor = args.cursor.read_text(encoding="utf-8").strip() if args.cursor.exists() else ""
+    cursor = args.cursor.read_text(encoding="utf-8") if args.cursor.exists() else ""
     produced = 0
+    received = filtered = malformed = 0
     retry = 1
     while args.limit is None or produced < args.limit:
         headers = {"User-Agent": f"TheEditBetweenKafka/1.0 ({args.contact})", "Accept": "text/event-stream"}
@@ -140,33 +158,40 @@ def ingest(args):
             with urlopen(Request(STREAM, headers=headers), timeout=25) as response:
                 LOGGER.info("Connected to Wikimedia; acknowledged this run: %s", produced)
                 for kind, identifier, data in event_stream(response):
-                    delay = 1
                     if kind == "error":
                         raise OSError("Wikimedia returned an SSE error")
                     if kind == "message":
+                        received += 1
                         try:
-                            event = json.loads(data)
-                        except ValueError:
+                            event = decode_event(data)
+                        except (ValueError, RecursionError):
                             LOGGER.warning("Discarded a malformed Wikimedia payload")
+                            malformed += 1
                             event = None
                         if wikipedia_event(event):
                             publisher.publish(RAW, event_key(event), event, event_time_ms(event))
                             produced += 1
                             if produced == 1 or produced % 100 == 0:
                                 LOGGER.info("Acknowledged %s events on %s", produced, RAW)
-                    if identifier:
+                        elif event is not None:
+                            filtered += 1
+                        if received % 100 == 0:
+                            LOGGER.info("Producer totals: received=%s acknowledged=%s filtered=%s malformed=%s",
+                                        received, produced, filtered, malformed)
+                    if identifier is not None and identifier != cursor:
                         save_cursor(args.cursor, identifier)
                         cursor = identifier
+                    delay = 1
                     if args.limit is not None and produced >= args.limit:
                         return
                 LOGGER.warning("Wikimedia closed the connection")
         except HTTPError as exc:
             if exc.code < 500 and exc.code != 429:
                 raise
-            retry_after = exc.headers.get("Retry-After", "")
-            delay = max(delay, int(retry_after) if retry_after.isdigit() else 30)
+            retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+            delay = max(delay, retry_after_seconds(retry_after))
             LOGGER.warning("Wikimedia returned HTTP %s; reconnecting in %s seconds", exc.code, delay)
-        except (URLError, HTTPException, OSError) as exc:
+        except (URLError, HTTPException, OSError, UnicodeDecodeError) as exc:
             if getattr(exc, "filename", None) is not None:
                 raise
             LOGGER.warning("Wikimedia connection interrupted: %s", exc)
@@ -176,8 +201,10 @@ def ingest(args):
 
 def revision_pair(event):
     if (
-        event.get("server_name") != "en.wikipedia.org"
-        or event.get("namespace") != 0
+        not wikipedia_event(event)
+        or event.get("server_name") != "en.wikipedia.org"
+        or type(event.get("namespace")) is not int
+        or event["namespace"] != 0
         or event.get("type") != "edit"
         or type(event.get("bot")) is not bool
     ):
@@ -186,7 +213,7 @@ def revision_pair(event):
     if not isinstance(ids, dict):
         return None
     old, new = ids.get("old"), ids.get("new")
-    if any(type(value) is not int or value <= 0 for value in (old, new)) or old == new:
+    if any(type(value) is not int or not 0 < value <= MAX_REVISION_ID for value in (old, new)) or old == new:
         return None
     return {"old_revision": old, "new_revision": new}
 
@@ -198,9 +225,11 @@ def enriched_record(event, pair, result, topic, partition, offset, source):
         "event_id": event_identity(event),
         "server_name": event["server_name"],
         "namespace": event.get("namespace"),
-        "title": event.get("title"),
-        "timestamp": event.get("timestamp"),
+        "title": event.get("title") if isinstance(event.get("title"), str) else None,
+        "timestamp": event.get("timestamp") if event_time_ms(event) is not None else None,
         "bot": event.get("bot"),
+        "user": event.get("user") if isinstance(event.get("user"), str) else None,
+        "comment": event.get("comment") if isinstance(event.get("comment"), str) else None,
         **pair,
         "status": result["status"],
         "error": result.get("error"),
@@ -239,6 +268,14 @@ def next_message(consumer):
     return message
 
 
+def log_sampling_counts(received, malformed, groups):
+    LOGGER.info("Revision worker totals: received=%s malformed=%s", received, malformed)
+    for bot, counts in groups.items():
+        LOGGER.info("%s: eligible=%s cooldown_skipped=%s attempted=%s fetched=%s failed=%s prose=%s",
+                    "Bot-marked" if bot else "Unflagged", counts["eligible"], counts["cooldown_skipped"],
+                    counts["attempted"], counts["fetched"], counts["failed"], counts["prose"])
+
+
 def revision_worker(args):
     publisher = Publisher(args.bootstrap)
     consumer = consumer_for(args, args.group, "earliest")
@@ -249,38 +286,61 @@ def revision_worker(args):
     next_commit = time.monotonic() + 2
     dirty = False
     produced = 0
+    received = malformed = 0
+    groups = {True: Counter(), False: Counter()}
+    next_summary = time.monotonic() + 60
     LOGGER.info("Sampling %s and publishing to %s as group %s", RAW, REVISIONS, args.group)
     try:
         while args.limit is None or produced < args.limit:
             message = next_message(consumer)
             if message is not None:
-                event = json.loads(message.value())
+                received += 1
+                try:
+                    event = decode_event(message.value())
+                except (ValueError, TypeError, RecursionError):
+                    LOGGER.warning("Discarded malformed raw event at %s:%s", message.partition(), message.offset())
+                    malformed += 1
+                    event = None
                 pair = revision_pair(event)
                 now = time.monotonic()
-                if pair and now >= max(next_global, next_group[event["bot"]]):
-                    result, backoff = enrich(pair, headers, include_excerpts=True)
-                    record = enriched_record(event, pair, result, RAW, message.partition(), message.offset(), "live")
-                    publisher.publish(REVISIONS, message.key(), record, event_time_ms(event))
-                    produced += 1
-                    now = time.monotonic()
-                    next_global = now + (120 if backoff else args.request_gap)
-                    next_group[event["bot"]] = now + args.group_gap
-                    LOGGER.info("Revision %s: %s%s", pair["new_revision"], result["status"],
-                                f" ({result['error']})" if "error" in result else "")
-                    if backoff:
-                        LOGGER.warning("Pausing comparisons for 120 seconds")
+                if pair:
+                    counts = groups[event["bot"]]
+                    counts["eligible"] += 1
+                    if now < max(next_global, next_group[event["bot"]]):
+                        counts["cooldown_skipped"] += 1
+                    else:
+                        counts["attempted"] += 1
+                        result, backoff = enrich(pair, headers, include_excerpts=True)
+                        record = enriched_record(event, pair, result, RAW, message.partition(), message.offset(), "live")
+                        publisher.publish(REVISIONS, message.key() or event_key(event), record, event_time_ms(event))
+                        produced += 1
+                        counts[result["status"]] += 1
+                        if result["status"] == "fetched" and result.get("size_band") in BANDS:
+                            counts["prose"] += 1
+                        now = time.monotonic()
+                        gap = max(120, result.get("retry_after_seconds", 120)) if backoff else args.request_gap
+                        next_global = now + gap
+                        next_group[event["bot"]] = now + args.group_gap
+                        LOGGER.info("Revision %s: %s%s", pair["new_revision"], result["status"],
+                                    f" ({result['error']})" if "error" in result else "")
+                        if backoff:
+                            LOGGER.warning("Pausing comparisons for %s seconds", gap)
                 consumer.store_offsets(message=message)
                 dirty = True
             if dirty and time.monotonic() >= next_commit:
                 commit_offsets(consumer)
                 dirty = False
                 next_commit = time.monotonic() + 2
+            if time.monotonic() >= next_summary:
+                log_sampling_counts(received, malformed, groups)
+                next_summary = time.monotonic() + 60
     finally:
         try:
             if dirty:
                 commit_offsets(consumer)
         finally:
             consumer.close()
+            log_sampling_counts(received, malformed, groups)
 
 
 def commit_offsets(consumer):
@@ -290,21 +350,41 @@ def commit_offsets(consumer):
             raise KafkaException(partition.error)
 
 
+def replay_comparison(comparison):
+    if not isinstance(comparison, dict) or comparison.get("status") not in ("fetched", "failed"):
+        raise ValueError("comparison must have fetched or failed status")
+    if comparison["status"] == "failed":
+        if not isinstance(comparison.get("error"), str) or not comparison["error"]:
+            raise ValueError("failed comparison must include an error")
+        return
+    if any(type(comparison.get(field)) is not int or comparison[field] < 0 for field in ("removed_words", "added_words")):
+        raise ValueError("fetched comparison must include nonnegative word counts")
+    if comparison.get("size_band") not in (*BANDS, None):
+        raise ValueError("unknown comparison size band")
+    if any(not isinstance(comparison.get(field), str) for field in ("before", "after")):
+        raise ValueError("fetched comparison must include before and after text")
+
+
 def replay(args):
     publisher = Publisher(args.bootstrap)
     rows = 0
     with args.file.open(encoding="utf-8") as fixture:
-        for line in fixture:
+        for line_number, line in enumerate(fixture, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
-            event = row["event"]
-            if not wikipedia_event(event):
-                raise ValueError(f"Replay row {rows + 1} is not a Wikipedia event")
+            try:
+                row = decode_event(line)
+                event = row.get("event")
+                if not wikipedia_event(event):
+                    raise ValueError("not a Wikipedia event")
+                pair = revision_pair(event) if "comparison" in row else None
+                if "comparison" in row:
+                    if pair is None:
+                        raise ValueError("no eligible revision pair")
+                    replay_comparison(row["comparison"])
+            except (ValueError, RecursionError) as exc:
+                raise ValueError(f"Replay line {line_number}: {exc}") from exc
             key = event_key(event)
-            pair = revision_pair(event) if "comparison" in row else None
-            if "comparison" in row and pair is None:
-                raise ValueError(f"Replay row {rows + 1} has no eligible revision pair")
             partition, offset = publisher.publish(REPLAY_RAW, key, event)
             if pair:
                 record = enriched_record(event, pair, row["comparison"], REPLAY_RAW, partition, offset, "replay")
@@ -325,13 +405,20 @@ def inspect_topic(args):
             message = next_message(consumer)
             if message is None:
                 continue
-            print(json.dumps({
+            key = message.key()
+            record = {
                 "topic": message.topic(),
                 "partition": message.partition(),
                 "offset": message.offset(),
-                "key": message.key().decode("utf-8") if message.key() else None,
-                "value": json.loads(message.value()),
-            }, ensure_ascii=False), flush=True)
+                "key": key.decode("utf-8", errors="replace") if key is not None else None,
+            }
+            value = message.value()
+            try:
+                record["value"] = decode_json(value) if value is not None else None
+            except (ValueError, TypeError, RecursionError) as exc:
+                record["value"] = value.decode("utf-8", errors="replace")
+                record["value_error"] = str(exc)
+            print(json.dumps(record, ensure_ascii=False), flush=True)
             count += 1
     finally:
         consumer.close()
@@ -376,7 +463,7 @@ def main():
     args = parser.parse_args()
     if hasattr(args, "contact") and (not args.contact.strip() or any(char in args.contact for char in "\r\n")):
         parser.error("--contact must be a nonempty single line")
-    if hasattr(args, "delay") and args.delay < 0:
+    if hasattr(args, "delay") and (not math.isfinite(args.delay) or args.delay < 0):
         parser.error("--delay must be zero or greater")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     signal.signal(signal.SIGTERM, signal.default_int_handler)
