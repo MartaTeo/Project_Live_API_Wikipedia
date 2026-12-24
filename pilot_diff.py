@@ -1,11 +1,15 @@
 import argparse
 import difflib
 import json
+import math
 import random
 import re
 import sys
 import time
 from collections import Counter
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -42,24 +46,45 @@ class DiffCells(HTMLParser):
             self.side = None
 
 
-def prose_words(lines):
-    words = []
-    for line in lines:
+def prose_lines(lines):
+    text = "\n".join(lines)
+    text = re.sub(r"<!--.*?(?:-->|\Z)", " ", text, flags=re.S)
+    text = re.sub(r"<ref\b[^>]*/>", " ", text, flags=re.I)
+    text = re.sub(r"<ref\b[^>]*>.*?(?:</ref\s*>|\Z)", " ", text, flags=re.I | re.S)
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith(("=", "|", "!", "{", "}", "*", "#", ";", ":")):
             continue
         if "[[" in line and re.search(r"\[\[\s*(Category|File|Image):", line, re.I):
             continue
-        line = re.sub(r"<!--.*?-->|<ref\b[^>]*>.*?</ref\s*>|<ref\b[^>]*/>|\{\{[^{}]*\}\}", " ", line, flags=re.I)
+        raw = line
+        line = re.sub(r"\{\{[^{}]*\}\}", " ", line)
+        if any(marker in line.casefold() for marker in ("{{", "}}", "<ref", "</ref", "<!--", "-->")):
+            continue
         line = re.sub(r"\[\[(?:[^\]|]+\|)?([^\]|]+)\]\]", r"\1", line)
         line = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", line)
-        line = re.sub(r"https?://\S+|<[^>]+>", " ", line)
-        if any(marker in line for marker in ("{{", "}}", "<ref", "</ref")):
-            continue
+        line = re.sub(r"</?[a-zA-Z][^>]*>", " ", line)
+        line = re.sub(r"https?://\S+", " ", line)
         tokens = WORD.findall(line.casefold())
         if len(tokens) >= 8:
-            words.extend(tokens)
-    return words
+            yield raw, " ".join(line.split()), tokens
+
+
+def prose_words(lines):
+    return [word for _, _, tokens in prose_lines(lines) for word in tokens]
+
+
+def excerpt(lines):
+    raw = "\n".join(lines)
+    if len(raw) <= 1600:
+        return raw
+    candidates = list(prose_lines(lines))
+    if not candidates:
+        return raw[:1600]
+    selected = "\n".join(line for line, _, _ in candidates)
+    if len(selected) <= 1600:
+        return selected
+    return "\n".join(clean for _, clean, _ in candidates)[:1600]
 
 
 def classify(body, *, include_excerpts=False):
@@ -79,8 +104,8 @@ def classify(body, *, include_excerpts=False):
         band = BANDS[0] if size < 25 else BANDS[1] if size < 75 else BANDS[2]
     result = {"removed_words": removed, "added_words": added, "size_band": band}
     if include_excerpts:
-        result["before"] = "\n".join(diff.lines["diff-deletedline"])[:1600]
-        result["after"] = "\n".join(diff.lines["diff-addedline"])[:1600]
+        result["before"] = excerpt(diff.lines["diff-deletedline"])
+        result["after"] = excerpt(diff.lines["diff-addedline"])
     return result
 
 
@@ -104,13 +129,16 @@ def capture(args, headers):
                 except ValueError:
                     continue
                 if (
-                    event.get("server_name") != "en.wikipedia.org"
+                    not isinstance(event, dict)
+                    or event.get("server_name") != "en.wikipedia.org"
                     or event.get("namespace") != 0
                     or event.get("type") != "edit"
                     or type(event.get("bot")) is not bool
                 ):
                     continue
-                revision = event.get("revision") or {}
+                revision = event.get("revision")
+                if not isinstance(revision, dict):
+                    continue
                 old, new = revision.get("old"), revision.get("new")
                 if any(type(value) is not int or value < 1 for value in (old, new)) or old == new or new in seen:
                     continue
@@ -139,20 +167,48 @@ def enrich(entry, headers, *, include_excerpts=False):
     request = Request(f"{COMPARE}?{parameters}", headers=headers)
     try:
         with urlopen(request, timeout=10) as response:
-            payload = json.loads(response.read(500_001))
+            data = response.read(500_001)
+            if len(data) > 500_000:
+                return {**entry, "status": "failed", "error": "Diff response exceeds 500 KB"}, False
+            payload = json.loads(data)
     except HTTPError as exc:
-        return {**entry, "status": "failed", "error": f"HTTP {exc.code}"}, exc.code in (429, 503)
-    except (OSError, ValueError) as exc:
+        backoff = exc.code in (429, 503)
+        result = {**entry, "status": "failed", "error": f"HTTP {exc.code}"}
+        if backoff and exc.headers:
+            result["retry_after_seconds"] = max(120, retry_after_seconds(exc.headers.get("Retry-After", ""), 120))
+        return result, backoff
+    except (OSError, HTTPException, ValueError, RecursionError) as exc:
         return {**entry, "status": "failed", "error": str(exc)}, False
+    if not isinstance(payload, dict):
+        return {**entry, "status": "failed", "error": "Invalid MediaWiki response"}, False
     if "error" in payload:
-        code = payload["error"].get("code", "unknown")
+        error = payload["error"]
+        code = error.get("code") if isinstance(error, dict) else None
+        code = code if isinstance(code, str) and code else "unknown"
         return {**entry, "status": "failed", "error": code}, code in ("maxlag", "ratelimited")
-    body = payload.get("compare", {}).get("body")
+    comparison = payload.get("compare")
+    body = comparison.get("body") if isinstance(comparison, dict) else None
     if not isinstance(body, str):
         return {**entry, "status": "failed", "error": "Missing diff body"}, False
     if body and not re.search(r"diff-(?:addedline|deletedline)", body):
         return {**entry, "status": "failed", "error": "Unrecognized diff HTML"}, False
-    return {**entry, "status": "fetched", **classify(body, include_excerpts=include_excerpts)}, False
+    try:
+        result = classify(body, include_excerpts=include_excerpts)
+    except (ValueError, AssertionError) as exc:
+        return {**entry, "status": "failed", "error": f"Invalid diff HTML: {exc}"}, False
+    return {**entry, "status": "fetched", **result}, False
+
+
+def retry_after_seconds(value, default=30):
+    try:
+        if value.isdigit():
+            return int(value)
+        deadline = parsedate_to_datetime(value)
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((deadline - datetime.now(timezone.utc)).total_seconds()))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def percent(numerator, denominator):
