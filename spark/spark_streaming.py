@@ -36,7 +36,7 @@ if ml_dir not in sys.path:
     sys.path.insert(0, ml_dir)
 
 from preprocessing import clean_wikitext, count_prose_words
-from scorer import PortableTextDetector, load_detector
+from scorer import PortableTextDetector, load_detector, load_diff_detector
 from spark_schema import EVENT_SCHEMA, REVISION_SCHEMA
 
 # Match Marta's Kafka handoff settings in kafka/README.md
@@ -51,6 +51,8 @@ OUTPUT_BASE = os.getenv("OUTPUT_BASE", "output")
 PORTABLE_MODEL_PATH = os.getenv("PORTABLE_MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector_portable.json.gz"))
 MODEL_PATH = os.getenv("MODEL_PATH", os.path.join(REPO_ROOT, "ml", "ai_detector.joblib"))
 METADATA_PATH = os.getenv("METADATA_PATH", os.path.join(REPO_ROOT, "ml", "model_metadata.json"))
+DIFF_MODEL_PATH = os.getenv("DIFF_MODEL_PATH", os.path.join(ml_dir, "diff_detector_portable.json.gz"))
+DIFF_METADATA_PATH = os.getenv("DIFF_METADATA_PATH", os.path.join(ml_dir, "diff_model_metadata.json"))
 MIN_SCORABLE_WORDS = int(os.getenv("MIN_SCORABLE_WORDS", "5"))
 WATERMARK_MINUTES = 2
 REVISIONS_WATERMARK_MINUTES = int(os.getenv("REVISIONS_WATERMARK_MINUTES", "15"))
@@ -93,6 +95,9 @@ def load_model():
 
 # Defensive load: uses pure-Python portable weights first, never crashes if joblib/sklearn is absent
 model, model_version, AI_THRESHOLD, model_metadata = load_model()
+diff_model, diff_model_version, DIFF_THRESHOLD, diff_metadata = load_diff_detector(
+    portable_path=DIFF_MODEL_PATH, metadata_path=DIFF_METADATA_PATH,
+)
 
 
 def predict_ai_scores(texts):
@@ -523,6 +528,19 @@ def update_score_windows(all_scores, latest_batch_ts=None):
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
 
+    summary_rows = []
+    for track in ("text", "diff"):
+        summary_rows.extend(score_window_rows(all_scores, latest_batch_ts, track))
+    latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
+    write_json_atomic(latest_score_win_path, summary_rows)
+
+
+def score_window_rows(all_scores, latest_batch_ts, track):
+    is_diff = track == "diff"
+    version_key = "diff_model_version" if is_diff else "model_version"
+    threshold_key = "diff_threshold" if is_diff else "threshold"
+    score_key = "diff_score" if is_diff else "ai_score"
+    high_key = "diff_high_score" if is_diff else "high_score"
     buckets = {}
     newest_dt = parse_utc_timestamp(latest_batch_ts)
 
@@ -539,8 +557,10 @@ def update_score_windows(all_scores, latest_batch_ts=None):
         win_start = win_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         win_end = win_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-        ver = rec.get("model_version")
-        thr = rec.get("threshold")
+        ver = rec.get(version_key)
+        if is_diff and ver is None:
+            continue
+        thr = rec.get(threshold_key)
         key = (win_start, win_end, rec.get("bot"), rec.get("size_band"), ver, thr)
         if key not in buckets:
             buckets[key] = {
@@ -563,10 +583,10 @@ def update_score_windows(all_scores, latest_batch_ts=None):
         b["prose_count"] += 1
         if rec.get("deletion_only"):
             b["deletion_only_count"] += 1
-        if rec.get("ai_score") is not None:
+        if rec.get(score_key) is not None:
             b["scored_count"] += 1
-            b["score_sum"] += float(rec["ai_score"])
-            if rec.get("high_score") is True:
+            b["score_sum"] += float(rec[score_key])
+            if rec.get(high_key) is True:
                 b["high_score_count"] += 1
         if rec.get("end_to_end_delay") is not None:
             b["delay_sum"] += float(rec["end_to_end_delay"])
@@ -607,7 +627,7 @@ def update_score_windows(all_scores, latest_batch_ts=None):
             "deletion_only_count": b["deletion_only_count"],
             "high_score_count": b["high_score_count"],
             "high_score_share": high_share,
-            "avg_ai_score": avg_score,
+            "avg_diff_score" if is_diff else "avg_ai_score": avg_score,
             "avg_delay_sec": avg_delay,
             "status": status,
         })
@@ -622,8 +642,7 @@ def update_score_windows(all_scores, latest_batch_ts=None):
             str(r["threshold"]),
         )
     )
-    latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
-    write_json_atomic(latest_score_win_path, summary_rows)
+    return summary_rows
 
 
 def update_drift_summary(all_scores):
@@ -632,10 +651,27 @@ def update_drift_summary(all_scores):
         return
 
     os.makedirs(WINDOW_DIR, exist_ok=True)
-    baseline = model_metadata.get("drift_baseline", {}) if isinstance(model_metadata, dict) else {}
-    base_human_mean = baseline.get("gen_test_human_scores", {}).get("mean")
-    base_ai_mean = baseline.get("gen_test_ai_scores", {}).get("mean")
-    base_oov = baseline.get("gen_test_oov_rate")
+    report = drift_for_track(all_scores, "text")
+    if diff_model is not None:
+        report["track_b"] = drift_for_track(all_scores, "diff")
+    write_json_atomic(os.path.join(WINDOW_DIR, "latest_drift.json"), report)
+
+
+def drift_for_track(all_scores, track):
+    is_diff = track == "diff"
+    metadata = diff_metadata if is_diff else model_metadata
+    version = diff_model_version if is_diff else model_version
+    threshold = DIFF_THRESHOLD if is_diff else AI_THRESHOLD
+    version_key = "diff_model_version" if is_diff else "model_version"
+    threshold_key = "diff_threshold" if is_diff else "threshold"
+    score_key = "diff_score" if is_diff else "ai_score"
+    high_key = "diff_high_score" if is_diff else "high_score"
+    explanation_key = "diff_explanation" if is_diff else "explanation"
+    dataset = "wetbench" if is_diff else "gen"
+    baseline = metadata.get("drift_baseline", {}) if isinstance(metadata, dict) else {}
+    base_human_mean = baseline.get(f"{dataset}_test_human_scores", {}).get("mean")
+    base_ai_mean = baseline.get(f"{dataset}_test_ai_scores", {}).get("mean")
+    base_oov = None if is_diff else baseline.get("gen_test_oov_rate")
 
     live_scores = []
     live_oovs = []
@@ -643,19 +679,19 @@ def update_drift_summary(all_scores):
     bot_anomalies = []
 
     for rec in all_scores:
-        if rec.get("model_version") != model_version:
+        if rec.get(version_key) != version or rec.get(threshold_key, threshold) != threshold:
             continue
-        score = rec.get("ai_score")
+        score = rec.get(score_key)
         if score is None:
             continue
         live_scores.append(float(score))
-        if rec.get("high_score") is True:
+        if rec.get(high_key) is True:
             high_count += 1
-        if rec.get("oov_rate") is not None:
+        if not is_diff and rec.get("oov_rate") is not None:
             live_oovs.append(float(rec["oov_rate"]))
 
         # Flag high-scoring routine bot edits as anomalies for README section 05 inspection
-        if rec.get("bot") is True and rec.get("high_score") is True:
+        if rec.get("bot") is True and rec.get(high_key) is True:
             bot_anomalies.append({
                 "score_key": rec.get("score_key"),
                 "event_ts": rec.get("event_ts"),
@@ -664,14 +700,14 @@ def update_drift_summary(all_scores):
                 "user": rec.get("user"),
                 "comment": rec.get("comment"),
                 "size_band": rec.get("size_band"),
-                "ai_score": score,
-                "threshold": rec.get("threshold"),
-                "oov_rate": rec.get("oov_rate"),
-                "explanation": rec.get("explanation"),
+                score_key: score,
+                "threshold": threshold,
+                "oov_rate": None if is_diff else rec.get("oov_rate"),
+                explanation_key: rec.get(explanation_key),
                 "after_clean_preview": (rec.get("after_clean_text") or "")[:280],
             })
 
-    bot_anomalies.sort(key=lambda item: item["ai_score"], reverse=True)
+    bot_anomalies.sort(key=lambda item: item[score_key], reverse=True)
 
     scored_count = len(live_scores)
     if scored_count > 0:
@@ -708,10 +744,11 @@ def update_drift_summary(all_scores):
         and live_mean_score > float(base_ai_mean)
     )
 
-    drift_report = {
+    return {
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": model_version,
-        "threshold": AI_THRESHOLD,
+        "model_version": version,
+        "threshold": threshold,
+        "reference_dataset": "WETBench" if is_diff else "GEN",
         "live_scored_count": scored_count,
         "live_mean_score": live_mean_score,
         "live_high_score_share": live_high_share,
@@ -726,8 +763,6 @@ def update_drift_summary(all_scores):
         "high_scoring_bot_anomaly_count": len(bot_anomalies),
         "high_scoring_bot_anomalies": bot_anomalies[:10],
     }
-    drift_path = os.path.join(WINDOW_DIR, "latest_drift.json")
-    write_json_atomic(drift_path, drift_report)
 
 
 def score_revisions(batch_df, batch_id):
@@ -885,7 +920,25 @@ def score_revisions(batch_df, batch_id):
             "explanation": None,
             "end_to_end_delay": delay_sec,
             "model_version": model_version,
+            "diff_model_version": diff_model_version,
+            "diff_threshold": DIFF_THRESHOLD if diff_model is not None else None,
+            "diff_score": None,
+            "diff_high_score": None,
+            "diff_explanation": None,
+            "diff_skip_reason": None,
         }
+
+        if diff_model is None:
+            record["diff_skip_reason"] = "model_unavailable"
+        elif not before_clean or not after_clean:
+            record["diff_skip_reason"] = "missing_before_or_after_prose"
+        elif before_clean == after_clean:
+            record["diff_skip_reason"] = "unchanged_prose"
+        else:
+            prob = diff_model.predict_score(before_clean, after_clean, clean_input=False)
+            record["diff_score"] = round(float(prob), 3)
+            record["diff_high_score"] = record["diff_score"] >= DIFF_THRESHOLD
+            record["diff_explanation"] = diff_model.explain(before_clean, after_clean, clean_input=False, top_k=5)
 
         if skip_reason is None:
             scorable_indices.append(len(pending_records))
@@ -975,6 +1028,10 @@ def score_revisions(batch_df, batch_id):
         "attempted": attempted,
         "fetched": fetched,
         "usable_prose": usable,
+        "diff_model_version": diff_model_version,
+        "diff_threshold": DIFF_THRESHOLD if diff_model is not None else None,
+        "diff_scored": sum(row["diff_score"] is not None for row in results),
+        "diff_high_score": sum(row["diff_high_score"] is True for row in results),
         "deletion_only": deletion_only_count,
         "unscorable_after_cleaning": unscorable_clean_count,
         "diff_success": diff_success,
@@ -1470,6 +1527,10 @@ def main():
         print(f"  revisions topic : {REVISIONS_TOPIC} (startingOffsets={STARTING_OFFSETS})")
         print(f"  checkpoints     : {CHECKPOINT_DIR}")
         print(f"  output folder   : {OUTPUT_BASE}")
+        if diff_model is not None:
+            print(f"  Track B         : {diff_model_version} loaded from {DIFF_MODEL_PATH} (threshold={DIFF_THRESHOLD})")
+        else:
+            print(f"  Track B         : unavailable ({DIFF_MODEL_PATH})")
         if isinstance(model, PortableTextDetector):
             print(f"  model           : {model_version} portable loaded from {PORTABLE_MODEL_PATH} (threshold={AI_THRESHOLD})")
         elif model is not None:

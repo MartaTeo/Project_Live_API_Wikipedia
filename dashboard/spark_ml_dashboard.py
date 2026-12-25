@@ -121,11 +121,23 @@ def revision_readout(row):
         else:
             relation = "at or above" if score >= threshold else "below"
             readings.append((label, f"{number(score)} is {relation} its {number(threshold, 2)} threshold."))
-    if row.get("ai_score") is not None and row.get("diff_score") is not None:
-        note = "The tracks test different signals. Compare their individual decision thresholds and feature contributions."
-    else:
-        note = "Only available scores can support an interpretation of this revision."
-    interpretation_key(readings, note, title="Reading this revision")
+    interpretation_key(readings, title="Reading this revision")
+    st.markdown(
+        '<div class="model-guide threshold-guide"><strong>Where do the thresholds come from?</strong>'
+        '<p>A threshold is the score that triggers a flag. Each model flags scores at or above its own threshold.</p>'
+        '<div class="guide-grid">'
+        '<div class="guide-panel guide-a"><b>Track A · 0.82 on GEN</b>'
+        'We tested the model on Wikipedia passages and AI rewrites. We checked false alarms on full human passages '
+        'and on short extracts of 15 and 40 words.</div>'
+        '<div class="guide-panel guide-b"><b>Track B · 0.66 on WETBench</b>'
+        'We tested the model on human and AI edits that aimed to make Wikipedia paragraphs more neutral. '
+        'The model compared each paragraph before and after the edit.</div></div>'
+        '<p>We tried several cutoffs on labeled examples held aside for validation. For each model, we kept the '
+        'cutoff that best balanced finding AI edits and avoiding false alarms (F1), with at most 10% of human '
+        'examples flagged in each check. We fixed those cutoffs before testing. The cards above show the cutoffs used for this run.</p>'
+        '<p>A flag means the edit crossed the cutoff. The score alone leaves authorship uncertain.</p></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def score_card(column, title, score, threshold, high, version, tone):
@@ -141,7 +153,7 @@ def score_card(column, title, score, threshold, high, version, tone):
             marker = ""
             if threshold is not None:
                 position = max(0, min(100, 100 * threshold))
-                marker = f'<span class="score-threshold" style="left:{position}%"></span>'
+                marker = f'<span class="score-threshold" style="left:{position}%"><span>Cutoff {number(threshold, 2)}</span></span>'
             if high is True:
                 status, state = "At or above threshold", "above"
             elif high is False:
@@ -256,12 +268,25 @@ def show_scores(rows):
             st.caption("Synthetic replay example with fictional page and revision IDs.")
         elif type(old) is int and type(new) is int and old > 0 and new > 0:
             st.link_button("Open Wikipedia revision comparison", f"https://en.wikipedia.org/w/index.php?diff={new}&oldid={old}")
-        interpretation_key((
-            ("Track A · text", "Cleaned after-text → word features → AI-like writing score."),
-            ("Track B · revision", "Cleaned before + after → structural changes and added words → AI-like edit score."),
-            ("Score and threshold", "Closer to 0 = more human-like. Closer to 1 = more AI-like. The dark marker is the decision threshold."),
-        ), "Green = below threshold · Yellow = at or above threshold · Grey = unavailable. Scores indicate model evidence. Live authorship is unknown.",
-                           title="How each model reads a revision")
+        st.markdown(
+            '<div class="model-guide"><strong>How each model reads a revision</strong>'
+            '<div class="guide-grid">'
+            '<div class="guide-panel guide-a"><b>Track A · How does the new text read?</b>'
+            '<div class="guide-flow"><span>After</span> → <span>Word choices</span> → <span>Score</span></div>'
+            'Track A looks for writing patterns in the revised passage.</div>'
+            '<div class="guide-panel guide-b"><b>Track B · What changed?</b>'
+            '<div class="guide-flow"><span>Before</span> + <span>After</span> → <span>Score</span></div>'
+            'Track B compares the two versions, including words added and changes in length.</div>'
+            '<div class="guide-panel"><b>How to read the score</b>'
+            '<div class="guide-scale"><span>0</span><span>1</span></div>'
+            '<div class="guide-range"><span>More human-like</span><span>More AI-like</span></div>'
+            'The dark tick on each score bar marks that model’s cutoff.</div></div>'
+            '<div class="guide-legend"><span class="score-indicator score-below">Below cutoff</span>'
+            '<span class="score-indicator score-above">At or above cutoff</span>'
+            '<span class="score-indicator score-unavailable">Score unavailable</span>'
+            '<span>Both scores describe patterns in the text. Who wrote it remains unknown.</span></div></div>',
+            unsafe_allow_html=True,
+        )
         a, b = st.columns(2)
         score_card(a, "Track A · text", row.get("ai_score"), row.get("threshold"),
                    row.get("high_score"), row.get("model_version"), "violet")
@@ -275,7 +300,12 @@ def show_scores(rows):
         if row.get("skip_reason"):
             st.caption(f"Track A skip reason: {row['skip_reason']}")
         if row.get("diff_skip_reason"):
-            st.caption(f"Track B skip reason: {row['diff_skip_reason']}")
+            reasons = {
+                "model_unavailable": "The revision model is unavailable.",
+                "missing_before_or_after_prose": "Track B needs readable text on both sides of the edit.",
+                "unchanged_prose": "The two excerpts contain identical prose after cleaning.",
+            }
+            st.caption(reasons.get(row["diff_skip_reason"], row["diff_skip_reason"]))
         mode = st.radio("Revision text", ("Raw excerpts", "Cleaned prose"), horizontal=True)
         st.caption("Raw excerpts retain changed source text where possible. Cleaned prose shows the model input after wiki markup removal. Each excerpt is limited to 1,600 characters.")
         before, after = st.columns(2)
@@ -414,20 +444,33 @@ def show_drift(report):
         st.info("Waiting for live drift metrics.")
         return
     st.caption(f"{report.get('model_version') or 'Model'} · updated {report.get('updated_at_utc') or '—'}")
+    is_diff = report.get("reference_dataset") == "WETBench"
+    reference = "WETBench" if is_diff else "GEN"
+    vocabulary = ("Edit features", "Track B uses the size and structure of the change and the words added.")
+    if not is_diff:
+        vocabulary = ("OOV drift", "Compare the share of unseen Track A word tokens with the pooled GEN test baseline.")
     interpretation_key((
-        ("Mean score shift", "Compare the mean capture score with the offline human and AI reference means."),
-        ("OOV drift", "Compare the share of unseen Track A word tokens with the pooled GEN test baseline."),
+        ("Mean score shift", f"Compare the capture mean with the human and AI examples in {reference}."),
+        vocabulary,
         ("Bot anomalies", "Bot-marked revisions at or above the model threshold. Examine the edit summary and changed text for context."),
     ), "Differences can reflect vocabulary, topics, edit lengths or task changes. The default replay fixture uses synthetic examples. Live edits have unknown AI authorship.")
     a, b, c = st.columns(3)
     a.metric("Capture mean score", number(report.get("live_mean_score")))
-    b.metric("Capture OOV rate", percent(report.get("live_mean_oov_rate")))
+    if is_diff:
+        b.metric("At or above threshold", percent(report.get("live_high_score_share")))
+    else:
+        b.metric("Capture OOV rate", percent(report.get("live_mean_oov_rate")))
     c.metric("Scored revisions", number(report.get("live_scored_count"), 0))
-    table([{"Measure": "Mean score", "Capture": number(report.get("live_mean_score")),
+    comparisons = [{"Measure": "Mean score", "Capture": number(report.get("live_mean_score")),
             "Human reference": number(report.get("baseline_human_mean_score")),
-            "AI reference": number(report.get("baseline_ai_mean_score")), "Pooled reference": "—"},
-           {"Measure": "OOV rate", "Capture": percent(report.get("live_mean_oov_rate")),
-            "Human reference": "—", "AI reference": "—", "Pooled reference": percent(report.get("baseline_oov_rate"))}])
+            "AI reference": number(report.get("baseline_ai_mean_score"))}]
+    if not is_diff:
+        comparisons[0]["Pooled reference"] = "—"
+        comparisons.append({"Measure": "OOV rate", "Capture": percent(report.get("live_mean_oov_rate")),
+                            "Human reference": "—", "AI reference": "—", "Pooled reference": percent(report.get("baseline_oov_rate"))})
+    table(comparisons)
+    if is_diff:
+        st.caption("Track B alerts require at least five scored revisions and a mean above the WETBench AI reference mean.")
     if report.get("model_version") == "tfidf-v1":
         st.caption("Track A alerts require at least five scored revisions. OOV alerts when the increase exceeds 15 percentage points. Score drift alerts when the mean exceeds the offline AI reference mean.")
     if report.get("oov_drift_alert"):
@@ -497,6 +540,9 @@ def show_health(stages, batches, scores, failures, drift):
     st.markdown("#### Model drift")
     if drift.get("model_version") or "live_scored_count" in drift:
         show_drift(drift)
+        if isinstance(drift.get("track_b"), dict):
+            st.divider()
+            show_drift(drift["track_b"])
     else:
         reports = [value for value in drift.values() if isinstance(value, dict) and "live_scored_count" in value]
         if reports:
@@ -663,7 +709,8 @@ st.markdown("""
 .st-key-model-score-violet {background:linear-gradient(145deg,#f9f6ff,#f1ebfc);}
 .st-key-model-score-teal {background:linear-gradient(145deg,#f5faf7,#eaf5ef); border-color:#dcebe1;}
 :is(.st-key-model-score-violet,.st-key-model-score-teal) [data-testid="stMetric"] {background:transparent; box-shadow:none; border:0; padding:0;}
-.score-meter {height:.64rem; background:rgba(78,55,126,.13); position:relative; border-radius:999px; margin:.1rem 0 0;}
+.score-threshold span {position:absolute; bottom:100%; left:50%; transform:translateX(-50%); white-space:nowrap; font-size:.86rem; font-weight:650; color:#423957;}
+.score-meter {height:.64rem; background:rgba(78,55,126,.13); position:relative; border-radius:999px; margin:1.6rem 0 0;}
 .score-fill {height:100%; display:block; border-radius:inherit; background:linear-gradient(90deg,#c7b5ee,#8965d4);}
 .score-meter.teal .score-fill {background:linear-gradient(90deg,#b8dfc7,#4d9d76);}
 .score-threshold {position:absolute; top:-.2rem; bottom:-.2rem; width:2px; background:#514666; border-radius:2px; transform:translateX(-1px);}
@@ -699,6 +746,33 @@ st.markdown("""
 [data-testid="stLinkButton"] a {border-color:#d6c9ef; color:#5b4590; background:#f9f6ff; border-radius:9px;}
 [data-testid="stLinkButton"] a:hover {color:#5b21b6; border-color:#b9a2e3; background:#f1eafa;}
 [data-testid="stText"] {white-space:pre-wrap; overflow-wrap:anywhere;}
+.model-guide {background:#f5f2fc; border:1px solid #ded5ef; border-radius:12px; padding:1rem; margin-bottom:.8rem; color:#423957;}
+.model-guide > strong {font-size:1.18rem; color:#352458;}
+.threshold-guide .guide-grid {grid-template-columns:repeat(2,minmax(0,1fr));}
+.threshold-guide p {font-size:1rem; line-height:1.55; margin:.6rem 0 0; color:#423957;}
+@media (max-width: 980px) {
+    .threshold-guide .guide-grid {grid-template-columns:1fr;}
+}
+.guide-grid {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.8rem; margin:.8rem 0;}
+.guide-panel {background:white; border:1px solid #e1dced; border-top:4px solid #9183ae; border-radius:6px; padding:.9rem; font-size:.96rem; line-height:1.45;}
+.guide-panel b {display:block; font-size:1.04rem; color:#302447;}
+.guide-a {border-top-color:#9070d2;}
+.guide-b {border-top-color:#52a681;}
+.guide-flow,.guide-scale,.guide-range,.guide-legend {display:flex; align-items:center; gap:.45rem; flex-wrap:wrap;}
+.guide-flow {margin:.75rem 0; font-weight:650;}
+.guide-flow span {padding:.32rem .55rem; background:#eee8fb; border-radius:4px; color:#563b8c;}
+.guide-b .guide-flow span {background:#e2f2e8; color:#235f47;}
+.guide-scale,.guide-range {justify-content:space-between; font-weight:600;}
+.guide-scale {margin-top:.55rem; gap:.7rem;}
+.guide-scale::before {content:""; order:1; flex:1; height:.5rem; background:linear-gradient(90deg,#e1d9f6,#7450ba);}
+.guide-scale span:last-child {order:2;}
+.guide-range {font-size:.87rem; margin-bottom:.55rem;}
+.guide-legend {gap:.65rem; font-size:.92rem;}
+.guide-legend .score-indicator {font-size:.88rem; border-radius:5px;}
+.guide-legend .score-unavailable {background:#ececf0; color:#494955; border-color:#dadbe1;}
+@media (max-width: 980px) {
+    .guide-grid {grid-template-columns:1fr;}
+}
 @media (max-width: 720px) {
     .st-key-hero, .st-key-feed-status, .st-key-diff-panel,
     .st-key-benchmark-gen, .st-key-benchmark-mixset, .st-key-benchmark-wetbench {padding:.8rem;}
