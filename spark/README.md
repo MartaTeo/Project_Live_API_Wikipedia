@@ -24,7 +24,7 @@ In `spark_streaming.py`, Spark pins `spark.sql.session.timeZone = "UTC"` and rea
 - `spark_schema.py` — explicit Spark schemas for both Kafka topics (`EVENT_SCHEMA` for raw events and `REVISION_SCHEMA` for pre-fetched revision diffs, including optional `user` and `comment`).
 - `spark_streaming.py` — main Spark Structured Streaming job (automatically selects the Kafka connector jar matching PySpark 3.5.x or 4.x, overridable via `KAFKA_PACKAGE`).
 - `requirements.txt` — Python dependencies needed to run Spark, ML scoring, and tests on the host (`pyspark`, `kafka-python`, `scikit-learn`, `joblib`, `numpy`).
-- `test_spark_pipeline.py` — offline unit test script (**19 tests**, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp-overflow/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, `model_version` separation, pure deletions, portable `tfidf-v1` wiring & wikitext cleaning, markup-only skip guards, `latest_drift.json` bot anomalies, low-prose window closure, and malformed revision DLQ.
+- `test_spark_pipeline.py` — offline unit test script (**20 tests**, no Docker or Kafka needed) checking filtering, title cleanup, deduplication, SQL null/timestamp-overflow/`sha2` edge cases, all 3 windows, multi-batch sink merging, idempotency, stage counts vs DLQ, 15-min score window closure, `model_version` separation, pure deletions, portable `tfidf-v1` wiring & wikitext cleaning, markup-only skip guards, `latest_drift.json` bot anomalies, low-prose window closure, and malformed revision DLQ.
 - `test_streaming_recovery.py` — real offline Structured Streaming test (3 tests, no Docker or Kafka needed) using `readStream` + `availableNow=True` to verify raw watermark late-event dropping, cross-batch deduplication, session-window closing, checkpoint stop/restart recovery, and 5-min-late revision survival inside the 15-min revision watermark.
 - `test_kafka_integration.py` — integration test (4 checks) verifying the 4 Docker Kafka topics and reading/cleaning the replay fixture with Spark.
 - `test_late_events.py` — live Kafka test producer that sends malformed JSON, non-English edits, duplicates, a session burst `[T, T+2m30s)`, late events (1 min inside vs 5 min outside the 2-minute watermark), and `+5 min` / follow-up nudges to close the session window.
@@ -47,6 +47,18 @@ When `spark_streaming.py` runs, it writes under `OUTPUT_BASE` (default `output/`
 - `output/window_metrics/latest_sliding.json` — merged 10-minute sliding windows (2-minute slide, `provisional` vs `closed`).
 - `output/window_metrics/latest_score_windows.json` — 5-minute event-time score summaries grouped by `bot`, `size_band`, `model_version`, and `threshold`.
 - `output/window_metrics/latest_drift.json` — live score & OOV drift vs GEN baseline plus top high-scoring routine bot anomaly examples.
+
+## Track B · Revision scoring
+
+Spark loads the existing portable revision detector from `ml/diff_detector_portable.json.gz` and its metadata from `ml/diff_model_metadata.json`. Set `DIFF_MODEL_PATH` or `DIFF_METADATA_PATH` to use alternate artifacts. The startup log identifies the active model and threshold. The exported `diff-v1` threshold is 0.66.
+
+For each sampled prose candidate, Track B compares the cleaned before and after excerpts using structural features and added words. It can score short revisions when both sides contain readable, different prose. Each record keeps Track A fields alongside `diff_model_version`, `diff_threshold`, `diff_score`, `diff_high_score`, `diff_explanation` and `diff_skip_reason`. Missing model files, empty sides and identical cleaned excerpts leave the Track B score null. The existing score key still identifies one record per revision and Track A model version.
+
+- `batch_metrics.jsonl` includes `diff_scored` and `diff_high_score` counts for each batch.
+- `latest_score_windows.json` contains distinct rows by model version and threshold. Track B uses `avg_diff_score` and its own scored denominator. Both tracks use the revision watermark.
+- `latest_drift.json` retains Track A at the top level and adds `track_b` with WETBench reference means, the capture mean, flagged share and up to ten high-scoring bot examples. Track B has no vocabulary drift baseline.
+
+For a fresh dual-model replay, use a new checkpoint and output directory, such as `checkpoints/replay-dual` and `output/replay-dual`, in the replay command below. With the standard fixture, expect two unique revisions with both scores, two editor groups per model and separate drift summaries. Point the dashboard at the same output directory.
 
 ## How to run it
 
@@ -101,7 +113,7 @@ Press `Ctrl+C` to stop Spark cleanly.
 
 ## How to run the tests
 
-1. **Offline unit tests (19 checks, no Docker or Kafka required):**
+1. **Offline unit tests (20 checks, no Docker or Kafka required):**
 ```bash
 python3 spark/test_spark_pipeline.py
 ```

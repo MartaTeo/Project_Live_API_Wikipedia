@@ -1174,6 +1174,8 @@ def main():
         win_75_ok = False
         win_del_ok = False
         for w in score_wins:
+            if "avg_ai_score" not in w:
+                continue
             if (
                 w["window"]["start"] == "2026-01-01T14:00:00Z"
                 and w["bot"] is False
@@ -1570,6 +1572,16 @@ def main():
             and "Category" not in wiki_rec.get("after_clean_text", "Category")
             and wiki_rec.get("user") == "EditorA"
             and wiki_rec.get("comment") == "Clarified lead sentence"
+            and wiki_rec.get("diff_model_version") == "diff-v1"
+            and wiki_rec.get("diff_threshold") == spark_streaming.diff_metadata["frozen_threshold"]
+            and wiki_rec.get("diff_score") == round(spark_streaming.diff_model.predict_score(
+                wiki_rec["before_clean_text"], wiki_rec["after_clean_text"], clean_input=False
+            ), 3)
+            and wiki_rec.get("diff_high_score") == (wiki_rec["diff_score"] >= wiki_rec["diff_threshold"])
+            and wiki_rec.get("diff_explanation", {}).get("top_structural_features")
+            and markup_rec.get("diff_skip_reason") == "missing_before_or_after_prose"
+            and markup_rec.get("diff_score") is None
+            and ml_batch_metrics.get("diff_scored") == 2
             and wiki_rec.get("ai_score") is not None
             and wiki_rec.get("high_score") is False
             and isinstance(wiki_rec.get("explanation"), dict)
@@ -1753,11 +1765,12 @@ def main():
         bad_dt = spark_streaming.parse_utc_timestamp("NOT_A_TIMESTAMP")
 
         if (
-            len(wins_after_b0) == 1
-            and wins_after_b0[0]["status"] == "provisional"
-            and wins_after_b0[0]["threshold"] == spark_streaming.AI_THRESHOLD
-            and len(wins_after_b1) == 1
-            and wins_after_b1[0]["status"] == "closed"
+            len(wins_after_b0) == 2
+            and {w["model_version"] for w in wins_after_b0} == {"tfidf-v1", "diff-v1"}
+            and all(w["status"] == "provisional" for w in wins_after_b0)
+            and {w["threshold"] for w in wins_after_b0} == {spark_streaming.AI_THRESHOLD, spark_streaming.DIFF_THRESHOLD}
+            and len(wins_after_b1) == 2
+            and all(w["status"] == "closed" for w in wins_after_b1)
             and legacy_dt is not None
             and legacy_dt.strftime("%Y-%m-%dT%H:%M:%SZ") == "2026-01-01T14:00:00Z"
             and bad_dt is None
@@ -1864,6 +1877,38 @@ def main():
             print("FAIL: Test 19 malformed revision DLQ or per-bot stage_counts failed")
             print("  bad_rev_out  :", bad_rev_out)
             print("  per_bot_stage:", per_bot_stage)
+            failed += 1
+
+        print("\n=== Test 20: Track B windows, drift and bot examples ===")
+        diff_sample = {
+            "event_ts": "2026-01-01T14:02:00Z", "bot": True, "size_band": "8–24",
+            "model_version": "tfidf-v1", "threshold": spark_streaming.AI_THRESHOLD,
+            "ai_score": 0.2, "high_score": False, "oov_rate": 0.1,
+            "diff_model_version": "diff-v1", "diff_threshold": spark_streaming.DIFF_THRESHOLD,
+            "diff_score": 0.9, "diff_high_score": True, "diff_explanation": {"top_structural_features": []},
+        }
+        skipped = {**diff_sample, "diff_score": None, "diff_high_score": None}
+        legacy = {key: value for key, value in diff_sample.items() if not key.startswith("diff_")}
+        sample = [diff_sample, skipped, legacy]
+        windows = spark_streaming.score_window_rows(sample, None, "diff")
+        drift = spark_streaming.drift_for_track(sample, "diff")
+        if (
+            len(windows) == 1
+            and windows[0]["prose_count"] == 2
+            and windows[0]["scored_count"] == 1
+            and windows[0]["avg_diff_score"] == 0.9
+            and windows[0]["high_score_share"] == 1.0
+            and drift["reference_dataset"] == "WETBench"
+            and drift["live_scored_count"] == 1
+            and drift["live_mean_oov_rate"] is None
+            and drift["baseline_human_mean_score"] == spark_streaming.diff_metadata["drift_baseline"]["wetbench_test_human_scores"]["mean"]
+            and drift["high_scoring_bot_anomaly_count"] == 1
+            and drift["high_scoring_bot_anomalies"][0]["diff_explanation"] == diff_sample["diff_explanation"]
+        ):
+            print("PASS: Track B uses its own counts, WETBench references and bot explanations")
+            passed += 1
+        else:
+            print("FAIL: Track B summary mismatch", windows, drift)
             failed += 1
 
         # ------------------------------------------------------------
