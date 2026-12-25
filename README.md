@@ -4,7 +4,7 @@
 
 ![01 Offline experiment](https://img.shields.io/badge/01-OFFLINE_EXPERIMENT-6C3DAD?style=for-the-badge)
 ![02 Live stream](https://img.shields.io/badge/02-LIVE_STREAM-007C70?style=for-the-badge)
-![Status prototype](https://img.shields.io/badge/NOW-LIVE_FEED_PROTOTYPE-C35B22?style=for-the-badge)
+![Replay verified](https://img.shields.io/badge/STATUS-REPLAY_VERIFIED-007C70?style=for-the-badge)
 
 > **The question**  
 > Can we recognize AI rewrites on held-out Wikipedia passages? How does it perform on MixSet’s published human-revised AI examples? Which ordinary bot edits receive similar scores?
@@ -13,7 +13,7 @@ A person can submit AI-revised prose from an ordinary account. A registered bot 
 
 | 📡 **What exists** | 🔬 **What we’ll test** | 🖥️ **What we’ll show** |
 | :--- | :--- | :--- |
-| A direct-feed Streamlit prototype. A recorded sample saw **30 events in 1.14 seconds**. | Whether the model holds up after human revision, and where ordinary bots confuse it. | Before-and-after text, model scores, and windowed comparisons of live edits. |
+| Two trained models and a dashboard that displays both scores on replay. | How often routine bot edits score highly in a live sample. | Before-and-after text, model scores and comparisons by edit size and time window. |
 
 **Prototype snapshot:** **26.4 events/s** · **11 bot-marked (37%)** · **19 unflagged (63%)**. These 30 events span several Wikimedia projects and action types. The study will count English Wikipedia prose edits separately. [Original snapshot](exploration/wiki_stream_overview.html#snapshot)
 
@@ -49,19 +49,23 @@ flowchart LR
 flowchart TD
     A["<b>WIKIMEDIA EVENTSTREAMS</b><br/>An edit arrives with revision IDs, event time and a bot flag"]
     B["<b>KAFKA · RAW EVENTS</b><br/>Preserve the original event so it can be replayed"]
-    C["<b>SPARK · CHECK + SELECT</b><br/>Validate and deduplicate English Wikipedia article edits"]
-    D["<b>MEDIAWIKI · FETCH THE DIFF</b><br/>Retrieve the before and after text for sampled edits"]
-    E["<b>SPARK · SCORE + WINDOW</b><br/>Apply the frozen model and group scores by event time"]
-    F["<b>STREAMLIT · INSPECT</b><br/>Show the diff, the score and event counts by window"]
-    A ==> B ==> C ==> D ==> E ==> F
+    C["Spark validates raw events and groups edits by event time"]
+    D["Revision worker samples edits and fetches both versions from MediaWiki"]
+    R["Kafka revisions topic"]
+    E["Spark cleans the text and scores Track A"]
+    M["ML scorer adds Track B and writes a dashboard copy"]
+    F["Streamlit displays both scores, diffs and windows"]
+    A ==> B ==> C
+    B ==> D ==> R ==> E ==> M ==> F
+    C ==> M
     classDef source fill:#D6F5EE,stroke:#007C70,stroke-width:3px,color:#092D28
     classDef transport fill:#DDEBFF,stroke:#245CA4,stroke-width:3px,color:#112B4D
     classDef compute fill:#FFE4C9,stroke:#B25418,stroke-width:3px,color:#442008
     classDef enrich fill:#FFF3CB,stroke:#9B6F10,stroke-width:3px,color:#3E2C0A
     classDef display fill:#F5DFFC,stroke:#883DA0,stroke-width:3px,color:#3C1945
     class A source
-    class B transport
-    class C,E compute
+    class B,R transport
+    class C,E,M compute
     class D enrich
     class F display
 ```
@@ -82,22 +86,22 @@ flowchart TD
 | **MixSet · human-revised AI** | Previously collected examples of AI drafts revised by people. | Test the text-only baseline on a different corpus and report those results separately. |
 | **Wikimedia · `bot` flag** | A true flag marks a bot event. A false flag means the event is unflagged. | Group live scores. Authorship of the changed prose remains unknown. |
 
-### Three evaluation tracks
+### Two models, three evaluations
 
 | Report separately | Task and test result |
 |---|---|
-| **GEN · general rewrites** | Evaluate on held-out Wikipedia passages and their LLM rewrites. Report results by edit category or size where the sample supports it. |
-| **MixSet · general rewrites after human revision** | Evaluate the text-only baseline on the published human-revised AI examples, using the corresponding comparison examples from MixSet. Report the external result alongside its genre differences. |
-| **WETBench · neutrality revisions** | Evaluate the diff model on the English neutrality subset using aligned human and LLM revisions. Report results for this task on their own. |
+| **GEN · general rewrites** | Track A reached 0.917 AUC on held-out Wikipedia passages. It reads the final text. |
+| **MixSet · human-revised AI** | Track A flagged 14.5% of 526 human-revised AI examples at the same cutoff. The genres also changed, so we cannot isolate the effect of human revision. |
+| **WETBench · neutrality revisions** | Track B reached 0.923 AUC on matched English revisions. Track A reached 0.596 on the same task. Seeing the original passage helped here. |
 
-Report counts and metrics per dataset. GEN and MixSet cover general rewriting, while this project uses WETBench specifically for neutrality revisions. Each result gets its own table or panel.
+The [ML results](ml/README.md) include counts, thresholds and results by edit size. WETBench covers neutrality edits, a narrow task compared with the range of changes on Wikipedia.
 
 <details>
 <summary><strong>How we train, split and evaluate</strong></summary>
 
 - **Text baseline.** Fit TF–IDF and logistic regression on GEN’s Wikipedia passages. Keep related versions together by article where possible and by prompt family at minimum.
 - **Diff model.** Use paired human and AI revisions with an actual before and after in both groups. Compare rewrite length, word overlap and sentence counts. A zero-change human example would make the task artificially easy.
-- **Holdout.** Start with a proposed **70/15/15** split. Set the threshold on validation data. Report precision, recall and false-positive rate on the test set, with counts and a breakdown by edit size.
+- **Holdout.** We split each training corpus 70/15/15 by prompt ID for GEN and base revision ID for WETBench. We chose the cutoffs on validation data before evaluating the test sets.
 - **Transfer.** Compare performance on direct AI rewrites and MixSet’s human-revised AI text. Report the genre difference. Differences between corpora limit what we can attribute to human revision alone.
 
 </details>
@@ -128,9 +132,9 @@ Report counts and metrics per dataset. GEN and MixSet cover general rewriting, w
 
 ## 05 · Open the dashboard
 
-1. **Show the edit.** Put before and after text side by side and reveal the score and Wikimedia bot flag.
-2. **Zoom out.** Compare live score distributions for bot-marked and unflagged prose edits with similar change sizes. Show how many edits survived each filter.
-3. **Make the detector explain itself through examples.** Inspect a high-scoring routine bot edit and a low-scoring human-revised AI example, if the data produces them. Compare those with the offline metrics to see where the detector's judgment breaks down.
+Start with the before and after text in Live Scored Diffs. The explanations show which words or changes pushed each score up or down. In Bot vs Unflagged, compare edits within the same size band and check the counts before interpreting a percentage. A single flagged edit can dominate a small group.
+
+Pipeline Health & Drift shows how much of the stream reached scoring. Offline Benchmarks gives the context for interpreting those scores. A routine bot edit can score highly even when the change is easy to explain by reading the diff.
 
 | Dashboard number | Denominator or unit |
 |---|---|
@@ -153,7 +157,7 @@ The script takes a seeded random sample within each bot-flag group and retrieves
 
 ---
 
-## 06 · Run the prototype
+## 06 · Run the dashboards
 
 From the directory containing the project scripts, use a Python environment with Streamlit installed.
 
@@ -189,7 +193,32 @@ PYTHONPATH=. python3 -m streamlit run dashboard/live_diff_dashboard.py --server.
 
 The **Revision Comparison** tab shows which sampled English Wikipedia revisions were retrieved, which contain prose changes, and how many edits from the two groups could be paired by size. It also shows the sampled before-and-after lines. It refreshes every two seconds and uses five UTC minute bins based on arrival time. A bounded background worker samples both groups and backs off on API limits. Set `WIKIMEDIA_CONTACT` to override the project URL in the Wikimedia request contact. The dashboard shares the pilot’s diff and prose rules. It shows enrichment results before the Kafka, Spark, and ML integration.
 
-### Start Kafka & Spark
+### Check the replay
+
+Start Docker Desktop. From the repository root, use the project Python environment with PySpark, Java 17 and the [dashboard dependencies](dashboard/requirements.txt). The [Kafka guide](kafka/README.md) and [Spark guide](spark/README.md) cover setup.
+
+```bash
+docker compose up -d --wait kafka
+docker compose run --rm --no-deps topics
+docker compose run --rm --no-deps --build producer replay
+CHECKPOINT_DIR=checkpoints/replay-check \
+OUTPUT_BASE=output/replay-check \
+RAW_TOPIC=wiki.replay.raw.v1 \
+REVISIONS_TOPIC=wiki.replay.revisions.v1 \
+STARTING_OFFSETS=earliest \
+python3 spark/spark_streaming.py
+```
+
+Use a fresh checkpoint and output name for a new run. Once Spark stores the two revisions, stop it with Ctrl+C and run the following from the same checkout.
+
+```bash
+python3 ml/stream_diff.py output/replay-check
+OUTPUT_BASE="$PWD/ml/output/replay-check" streamlit run dashboard/spark_ml_dashboard.py --server.port 8503
+```
+
+Open [localhost:8503](http://localhost:8503). We verified two stored revisions and two scores per model in a clean checkout. Both edits are from the synthetic Fixture Lake example. The [score breakdown](ml/README.md#track-b-on-a-stream-of-revisions) explains why the models disagree on revision 7003.
+
+### Start the live stream
 
 From the repository root (using the unified [`docker-compose.yml`](docker-compose.yml)):
 
@@ -198,7 +227,15 @@ docker compose --profile live up --build -d
 docker compose --profile live logs -f producer revisions
 ```
 
-The [Kafka handoff](kafka/README.md) documents broker addresses, topic schemas, retention, recovery behavior, and the offline replay path. The [Spark Structured Streaming guide](spark/README.md) documents `spark/spark_streaming.py`, its `spark-submit` command, replay/checkpoint recovery, and all automated tests. Next up: training the offline ML models in `ml/` and connecting the Streamlit dashboard directly to Spark's output.
+Stop the replay dashboard with Ctrl+C if it still occupies port 8503. Run each command below in a separate terminal from the same checkout. Keep all three running during the capture.
+
+```bash
+CHECKPOINT_DIR=checkpoints/live OUTPUT_BASE=output/live python3 spark/spark_streaming.py
+python3 ml/stream_diff.py output/live --watch
+OUTPUT_BASE="$PWD/ml/output/live" streamlit run dashboard/spark_ml_dashboard.py --server.port 8503
+```
+
+Spark writes Track A to `output/live`. The ML process adds Track B under `ml/output/live`. If the dashboard shows zero Track B scores, check the selected folder and the scorer terminal first.
 
 ---
 
@@ -206,7 +243,7 @@ The [Kafka handoff](kafka/README.md) documents broker addresses, topic schemas, 
 
 | Owner | Scope |
 |---|---|
-| **Marta** | **Kafka** · Ingest Wikimedia events, publish them to Kafka, and set up topics and replay. |
+| **Marta** | Kafka ingestion, revision retrieval, replay, dashboards and the standalone Track B scorer. |
 | **Rares** | **Spark Structured Streaming** · Read from Kafka, validate and process events, and build the event-time aggregations. |
 | **Marta + Rares** | **Streaming ML and evaluation** · Train and validate the model, integrate live scoring, and evaluate the results together. |
 
@@ -215,9 +252,9 @@ The [Kafka handoff](kafka/README.md) documents broker addresses, topic schemas, 
 - ✅ **Done** · Explore the source and build a direct-feed dashboard prototype.
 - ✅ **Done** · Run an initial diff-enrichment pilot and count comparable prose edits.
 - [ ] Gather a larger matched prose sample before comparing live score distributions.
-- [ ] Train and evaluate the text baseline and revision comparison.
+- [x] Train and evaluate both models.
 - ✅ **Done** · Provide Kafka ingestion, sampled revision comparisons, and replay topics for the Spark handoff.
 - ✅ **Done** · Connect Spark Structured Streaming to Kafka raw & revisions topics and verify replay, checkpoint restart, and late-event watermark handling.
-- [ ] Plug the trained ML models into Spark and connect the Streamlit dashboard to Spark's output.
-- [ ] Verify the final end-to-end `spark-submit` + integrated dashboard run from a clean checkout.
+- [x] Verify both scores in the dashboard on a clean-checkout replay using `python3 spark/spark_streaming.py`.
+- [ ] Run the live capture and record counts, delays, examples and screenshots for the report.
 - [ ] Submit the final code, README and `report.pdf` on `main`. Both partners work on individual branches and document their contributions with regular commits.

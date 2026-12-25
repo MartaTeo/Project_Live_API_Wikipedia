@@ -19,14 +19,18 @@ Offline training, evaluation (Track A: `szyszy/GEN` & `ONE-Lab/MixSet`; Track B:
 
 ## Track B on a stream of revisions
 
+`stream_diff.py` prepares the dashboard files from a saved replay or a growing live feed. `test_stream_diff.py` checks the handoff and repeat scoring.
+
+The two thresholds come from separate validation sets. For Track A we used GEN and checked the false positive rate on full passages and on 15- and 40-word excerpts. For Track B we used WETBench neutrality revisions. In both cases we aimed to flag at most 10% of the human examples on validation and fixed the cutoff before testing. The dashboard flags scores at or above 0.82 for Track A and 0.66 for Track B. These cutoffs give us a consistent way to compare edits. The false positive rate on live Wikipedia is unknown.
+
 The standalone scorer reads the cleaned before and after text from Spark's output. It adds Track B scores, explanations and flags at the saved 0.66 threshold. Empty or identical passages get a skip reason. The dashboard copy keeps the original Track A scores and includes separate five-minute summaries and WETBench comparisons.
 
 From the repository root, run the tests and score the saved replay.
 
 ```bash
 python ml/test_stream_diff.py -v
-python ml/stream_diff.py output/replay-v2
-OUTPUT_BASE=ml/output/replay-v2 streamlit run dashboard/spark_ml_dashboard.py --server.port 8503
+python ml/stream_diff.py output/replay-check
+OUTPUT_BASE="$PWD/ml/output/replay-check" streamlit run dashboard/spark_ml_dashboard.py --server.port 8503
 ```
 
 For a live run, start the usual Kafka and Spark pipeline with `OUTPUT_BASE=output/live`. Run the following in a separate terminal and leave it running.
@@ -37,7 +41,14 @@ python ml/stream_diff.py output/live --watch
 
 In another terminal, launch the dashboard with `OUTPUT_BASE=ml/output/live`. The scorer checks for changes every three seconds. Each source folder needs a distinct name because the dashboard copy uses that name under `ml/output/`.
 
-The fixture should show two revisions with two scores each. Track B flags the removal of a sentence in revision 7003. The sharp drop in passage length is a strong signal for this model, so routine deletions deserve a closer look. The sample covers only revisions that Spark kept as prose candidates.
+The [replay instructions](../README.md#check-the-replay) show how to generate the input. We checked both revisions of Fixture Lake in a clean checkout.
+
+| Revision | Track A | Track B |
+|---|---:|---:|
+| 7002 | 0.745 | 0.001 |
+| 7003 | 0.625 | 0.997 |
+
+Revision 7003 is a useful example of why we kept both scores. FixtureBot removes a sentence and leaves the rest of the passage intact. Track A scores the remaining text below its cutoff. Track B picks up the sharp drop in length and flags the edit. A simple deletion can look like a substantial rewrite to this model. The replay checks that the scores reach the dashboard. We need live examples to see how often this happens.
 
 ## How to run
 
