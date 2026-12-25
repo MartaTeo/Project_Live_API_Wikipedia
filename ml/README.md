@@ -17,6 +17,28 @@ Offline training, evaluation (Track A: `szyszy/GEN` & `ONE-Lab/MixSet`; Track B:
 - `test_text_baseline.py` — offline verification suite (8 checks) for Track A artifacts, short-text/empty guardrails, portable parity, `prompt_id` disjointness, MixSet rigor, OOV parity, and corpus cleaning.
 - `test_diff_model.py` — offline verification suite (6 checks) for Track B artifacts, portable parity, surgical-human vs broad-LLM ranking & explanations, `base_revid` disjointness, calibration, within-band AUC, ablations, and 4-LLM coverage.
 
+## Track B on a stream of revisions
+
+The standalone scorer reads the cleaned before and after text from Spark's output. It adds Track B scores, explanations and flags at the saved 0.66 threshold. Empty or identical passages get a skip reason. The dashboard copy keeps the original Track A scores and includes separate five-minute summaries and WETBench comparisons.
+
+From the repository root, run the tests and score the saved replay.
+
+```bash
+python ml/test_stream_diff.py -v
+python ml/stream_diff.py output/replay-v2
+OUTPUT_BASE=ml/output/replay-v2 streamlit run dashboard/spark_ml_dashboard.py --server.port 8503
+```
+
+For a live run, start the usual Kafka and Spark pipeline with `OUTPUT_BASE=output/live`. Run the following in a separate terminal and leave it running.
+
+```bash
+python ml/stream_diff.py output/live --watch
+```
+
+In another terminal, launch the dashboard with `OUTPUT_BASE=ml/output/live`. The scorer checks for changes every three seconds. Each source folder needs a distinct name because the dashboard copy uses that name under `ml/output/`.
+
+The fixture should show two revisions with two scores each. Track B flags the removal of a sentence in revision 7003. The sharp drop in passage length is a strong signal for this model, so routine deletions deserve a closer look. The sample covers only revisions that Spark kept as prose candidates.
+
 ## How to run
 
 Run from the repository root:
