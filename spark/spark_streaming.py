@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -12,6 +13,8 @@ from pyspark.sql.functions import (
     col,
     concat,
     count,
+    current_timestamp,
+    expr,
     from_json,
     get_json_object,
     lit,
@@ -185,6 +188,15 @@ def compute_clean_oov(text):
     return None
 
 
+def not_in_future(event_ts):
+    """Turn timestamps more than one minute ahead of now into NULL so future edits are rejected.
+
+    Spark's watermark follows the newest event time, so one far-future edit (e.g. year 2099)
+    would jump the watermark forward and cause every real edit after it to be dropped as late.
+    """
+    return when(event_ts <= current_timestamp() + expr("INTERVAL 1 MINUTE"), event_ts)
+
+
 def parse_raw_events(raw_df):
     """Parse raw JSON strings from Kafka and clean event_id, event_ts, and title step by step."""
     json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
@@ -225,7 +237,7 @@ def parse_raw_events(raw_df):
     )
     parsed_df = parsed_df.withColumn(
         "event_ts",
-        coalesce(unix_ts, col("meta_dt").cast("timestamp")),
+        not_in_future(coalesce(unix_ts, col("meta_dt").cast("timestamp"))),
     )
 
     # Step 4: Normalize the article title ("Fixture_Lake" -> "Fixture Lake")
@@ -293,7 +305,7 @@ def parse_revisions_checked(rev_raw_df):
         col("r.event_id").alias("event_id"),
         col("r.server_name").alias("server_name"),
         col("r.title").alias("raw_title"),
-        coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp")).alias("event_ts"),
+        not_in_future(coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp"))).alias("event_ts"),
         col("r.bot").alias("bot"),
         col("r.user").alias("user"),
         col("r.comment").alias("comment"),
@@ -1290,7 +1302,41 @@ def save_sliding(batch_df, batch_id):
     print(f"Sliding windows (batch {batch_id}): {len(batch_records)} updated, {len(all_records)} total -> {latest_path}")
 
 
+def check_before_start():
+    """Stop with a clear error before Spark writes placeholder scores or overwrites old counts."""
+    first_server = KAFKA_SERVER.split(",")[0].strip()
+    try:
+        host, port_str = first_server.rsplit(":", 1)
+        conn = socket.create_connection((host, int(port_str)), timeout=5)
+        conn.close()
+    except (OSError, ValueError) as err:
+        sys.exit(
+            f"Kafka is not reachable at {KAFKA_SERVER} ({err}). "
+            "Start it first with: docker compose up -d --wait kafka"
+        )
+
+    if model is None:
+        sys.exit(
+            f"No Track A model found at {PORTABLE_MODEL_PATH}. "
+            "Refusing to start so placeholder scores are not written."
+        )
+
+    # A fresh checkpoint starts again at batch 0 and would overwrite earlier batch counts in OUTPUT_BASE
+    output_has_data = (
+        os.path.exists(STAGE_COUNTS_FILE)
+        or os.path.exists(METRICS_FILE)
+        or os.path.exists(os.path.join(OUTPUT_DIR, "scores.jsonl"))
+    )
+    checkpoint_has_state = os.path.isdir(CHECKPOINT_DIR) and len(os.listdir(CHECKPOINT_DIR)) > 0
+    if output_has_data and not checkpoint_has_state:
+        sys.exit(
+            f"{OUTPUT_BASE} already contains results but {CHECKPOINT_DIR} is new or empty. "
+            "Use a fresh OUTPUT_BASE or delete the old output folder first."
+        )
+
+
 def main():
+    check_before_start()
     spark = (
         SparkSession.builder
         .appName("WikiEditStreaming")

@@ -65,7 +65,8 @@ def main():
         print("Start Kafka first with: docker compose up -d --wait kafka")
         sys.exit(1)
 
-    now = datetime.now(timezone.utc)
+    # Start 6 minutes in the past so the "+5 min" test events are not rejected as future-dated
+    now = datetime.now(timezone.utc) - timedelta(minutes=6)
     base_rev = int(time.time())
 
     # ------------------------------------------------------------

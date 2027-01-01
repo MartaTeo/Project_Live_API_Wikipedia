@@ -278,6 +278,29 @@ def main():
         print("FAIL: length_ratio or log_length_ratio bounds failed")
         failed += 1
 
+    # ------------------------------------------------------------
+    # TEST 9: Self-closing <ref name="a"/> must keep the sentence after it
+    # ------------------------------------------------------------
+    print("\n=== Test 9: Reused self-closing reference and HTML entities ===")
+
+    reused_ref = (
+        'The lake was formed by a glacier.<ref name="a"/> It was first surveyed in 1894 '
+        "by French engineers.<ref>Smith 1901</ref> It is 5&nbsp;km long."
+    )
+    cleaned_reused = clean_wikitext(reused_ref, min_words_per_line=1)
+    expected_reused = (
+        "The lake was formed by a glacier. It was first surveyed in 1894 "
+        "by French engineers. It is 5 km long."
+    )
+    print("  Cleaned:", cleaned_reused)
+
+    if cleaned_reused == expected_reused:
+        print("PASS: sentence after self-closing <ref/> kept and &nbsp; decoded cleanly")
+        passed += 1
+    else:
+        print("FAIL: reused ref or HTML entity check failed:", repr(cleaned_reused))
+        failed += 1
+
     print(f"\nDone: {passed} passed, {failed} failed.")
     if failed > 0:
         sys.exit(1)
