@@ -1,6 +1,7 @@
 import json
 import os
 import signal
+import socket
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -1301,7 +1302,41 @@ def save_sliding(batch_df, batch_id):
     print(f"Sliding windows (batch {batch_id}): {len(batch_records)} updated, {len(all_records)} total -> {latest_path}")
 
 
+def check_before_start():
+    """Stop with a clear error before Spark writes placeholder scores or overwrites old counts."""
+    first_server = KAFKA_SERVER.split(",")[0].strip()
+    try:
+        host, port_str = first_server.rsplit(":", 1)
+        conn = socket.create_connection((host, int(port_str)), timeout=5)
+        conn.close()
+    except (OSError, ValueError) as err:
+        sys.exit(
+            f"Kafka is not reachable at {KAFKA_SERVER} ({err}). "
+            "Start it first with: docker compose up -d --wait kafka"
+        )
+
+    if model is None:
+        sys.exit(
+            f"No Track A model found at {PORTABLE_MODEL_PATH}. "
+            "Refusing to start so placeholder scores are not written."
+        )
+
+    # A fresh checkpoint starts again at batch 0 and would overwrite earlier batch counts in OUTPUT_BASE
+    output_has_data = (
+        os.path.exists(STAGE_COUNTS_FILE)
+        or os.path.exists(METRICS_FILE)
+        or os.path.exists(os.path.join(OUTPUT_DIR, "scores.jsonl"))
+    )
+    checkpoint_has_state = os.path.isdir(CHECKPOINT_DIR) and len(os.listdir(CHECKPOINT_DIR)) > 0
+    if output_has_data and not checkpoint_has_state:
+        sys.exit(
+            f"{OUTPUT_BASE} already contains results but {CHECKPOINT_DIR} is new or empty. "
+            "Use a fresh OUTPUT_BASE or delete the old output folder first."
+        )
+
+
 def main():
+    check_before_start()
     spark = (
         SparkSession.builder
         .appName("WikiEditStreaming")

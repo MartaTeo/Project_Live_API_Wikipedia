@@ -10,6 +10,7 @@ Run from the repo root:
 import json
 import os
 import shutil
+import socket
 import sys
 import time
 from pyspark.sql import SparkSession
@@ -1908,6 +1909,90 @@ def main():
                 future_raw_row["error"],
                 future_rev_row["rev_error"],
             )
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 21: Startup guard stops early on bad Kafka, missing model, or stale output
+        # ------------------------------------------------------------
+        print("\n=== Test 21: Startup preflight checks (check_before_start) ===")
+
+        old_kafka_server = spark_streaming.KAFKA_SERVER
+        old_model_21 = spark_streaming.model
+        old_ckpt_21 = spark_streaming.CHECKPOINT_DIR
+        old_stage_21 = spark_streaming.STAGE_COUNTS_FILE
+        old_metrics_21 = spark_streaming.METRICS_FILE
+        old_output_dir_21 = spark_streaming.OUTPUT_DIR
+        tmp_preflight_dir = os.path.join(current_dir, "_tmp_test_preflight")
+        if os.path.exists(tmp_preflight_dir):
+            shutil.rmtree(tmp_preflight_dir)
+
+        kafka_err_msg = ""
+        model_err_msg = ""
+        output_err_msg = ""
+        dummy_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # 1) Unreachable Kafka port (closed ephemeral port fails fast)
+            closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed_sock.bind(("127.0.0.1", 0))
+            closed_port = closed_sock.getsockname()[1]
+            closed_sock.close()
+
+            spark_streaming.KAFKA_SERVER = f"127.0.0.1:{closed_port}"
+            try:
+                spark_streaming.check_before_start()
+            except SystemExit as exc:
+                kafka_err_msg = str(exc)
+
+            # Open a tiny local listening socket so check #1 passes for checks #2 and #3
+            dummy_server.bind(("127.0.0.1", 0))
+            dummy_server.listen(5)
+            open_port = dummy_server.getsockname()[1]
+            spark_streaming.KAFKA_SERVER = f"127.0.0.1:{open_port}"
+
+            # 2) Missing Track A model
+            spark_streaming.model = None
+            try:
+                spark_streaming.check_before_start()
+            except SystemExit as exc:
+                model_err_msg = str(exc)
+
+            # 3) Existing output folder with missing checkpoint directory
+            spark_streaming.model = old_model_21
+            os.makedirs(tmp_preflight_dir, exist_ok=True)
+            stale_stage = os.path.join(tmp_preflight_dir, "stage_counts.jsonl")
+            with open(stale_stage, "w", encoding="utf-8") as f:
+                f.write('{"batch_id": 0}\n')
+            spark_streaming.STAGE_COUNTS_FILE = stale_stage
+            spark_streaming.METRICS_FILE = os.path.join(tmp_preflight_dir, "batch_metrics.jsonl")
+            spark_streaming.OUTPUT_DIR = os.path.join(tmp_preflight_dir, "scored_edits")
+            spark_streaming.CHECKPOINT_DIR = os.path.join(tmp_preflight_dir, "missing_ckpt")
+            try:
+                spark_streaming.check_before_start()
+            except SystemExit as exc:
+                output_err_msg = str(exc)
+        finally:
+            dummy_server.close()
+            spark_streaming.KAFKA_SERVER = old_kafka_server
+            spark_streaming.model = old_model_21
+            spark_streaming.CHECKPOINT_DIR = old_ckpt_21
+            spark_streaming.STAGE_COUNTS_FILE = old_stage_21
+            spark_streaming.METRICS_FILE = old_metrics_21
+            spark_streaming.OUTPUT_DIR = old_output_dir_21
+            if os.path.exists(tmp_preflight_dir):
+                shutil.rmtree(tmp_preflight_dir)
+
+        if (
+            "Kafka is not reachable" in kafka_err_msg
+            and "No Track A model" in model_err_msg
+            and "already contains results" in output_err_msg
+        ):
+            print("PASS: startup preflight exits early for unreachable Kafka, missing model, and stale output")
+            passed += 1
+        else:
+            print("FAIL: Test 21 preflight checks did not exit as expected")
+            print("  kafka_err :", kafka_err_msg)
+            print("  model_err :", model_err_msg)
+            print("  output_err:", output_err_msg)
             failed += 1
 
         # ------------------------------------------------------------
