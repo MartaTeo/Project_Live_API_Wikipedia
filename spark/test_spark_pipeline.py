@@ -1867,6 +1867,50 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
+        # TEST 20: Future-dated edits are rejected in both streams
+        # ------------------------------------------------------------
+        print("\n=== Test 20: Future-dated edits are rejected ===")
+
+        in_one_hour = int(time.time()) + 3600
+        future_raw = json.dumps({
+            "meta": {"id": "future-1"},
+            "timestamp": in_one_hour,
+            "server_name": "en.wikipedia.org",
+            "type": "edit",
+            "namespace": 0,
+            "bot": False,
+            "title": "Future Page",
+            "revision": {"old": 1, "new": 2},
+        })
+        future_rev = json.dumps({
+            "event_id": "future-2",
+            "new_revision": 3,
+            "timestamp": in_one_hour,
+        })
+
+        future_raw_df = spark.createDataFrame([(future_raw,)], ["raw_value"])
+        future_raw_row = spark_streaming.validate_raw_events(
+            spark_streaming.parse_raw_events(future_raw_df)
+        ).collect()[0]
+
+        future_rev_df = spark.createDataFrame([(future_rev,)], ["value"])
+        future_rev_row = spark_streaming.parse_revisions_checked(future_rev_df).collect()[0]
+
+        if (
+            future_raw_row["error"] == "missing or invalid timestamp/revision"
+            and future_rev_row["rev_error"] == "missing or invalid revision timestamp"
+        ):
+            print("PASS: edits dated one hour ahead are rejected in both raw and revision streams")
+            passed += 1
+        else:
+            print(
+                "FAIL: Test 20 accepted a future-dated edit:",
+                future_raw_row["error"],
+                future_rev_row["rev_error"],
+            )
+            failed += 1
+
+        # ------------------------------------------------------------
         # Final summary
         # ------------------------------------------------------------
         print(f"\nDone: {passed} passed, {failed} failed.")

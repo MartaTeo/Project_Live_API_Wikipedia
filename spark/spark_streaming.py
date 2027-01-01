@@ -12,6 +12,8 @@ from pyspark.sql.functions import (
     col,
     concat,
     count,
+    current_timestamp,
+    expr,
     from_json,
     get_json_object,
     lit,
@@ -185,6 +187,15 @@ def compute_clean_oov(text):
     return None
 
 
+def not_in_future(event_ts):
+    """Turn timestamps more than one minute ahead of now into NULL so future edits are rejected.
+
+    Spark's watermark follows the newest event time, so one far-future edit (e.g. year 2099)
+    would jump the watermark forward and cause every real edit after it to be dropped as late.
+    """
+    return when(event_ts <= current_timestamp() + expr("INTERVAL 1 MINUTE"), event_ts)
+
+
 def parse_raw_events(raw_df):
     """Parse raw JSON strings from Kafka and clean event_id, event_ts, and title step by step."""
     json_df = raw_df.withColumn("data", from_json(col("raw_value"), EVENT_SCHEMA))
@@ -225,7 +236,7 @@ def parse_raw_events(raw_df):
     )
     parsed_df = parsed_df.withColumn(
         "event_ts",
-        coalesce(unix_ts, col("meta_dt").cast("timestamp")),
+        not_in_future(coalesce(unix_ts, col("meta_dt").cast("timestamp"))),
     )
 
     # Step 4: Normalize the article title ("Fixture_Lake" -> "Fixture Lake")
@@ -293,7 +304,7 @@ def parse_revisions_checked(rev_raw_df):
         col("r.event_id").alias("event_id"),
         col("r.server_name").alias("server_name"),
         col("r.title").alias("raw_title"),
-        coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp")).alias("event_ts"),
+        not_in_future(coalesce(rev_unix_ts, col("r.processed_at").cast("timestamp"))).alias("event_ts"),
         col("r.bot").alias("bot"),
         col("r.user").alias("user"),
         col("r.comment").alias("comment"),
