@@ -8,6 +8,7 @@ scoring with models trained on clean datasets (GEN, MixSet, WETBench).
 """
 
 import difflib
+import html
 import math
 import re
 
@@ -63,10 +64,11 @@ def clean_wikitext(raw_text, min_words_per_line=8):
     if not raw_text:
         return ""
 
-    # Strip complete multiline HTML comments and <ref>...</ref> blocks before splitting lines
+    # Strip complete multiline HTML comments and <ref> blocks before splitting lines.
+    # Remove self-closing <ref name="a"/> first so it cannot swallow text up to a later </ref>.
     text = re.sub(r"<!--.*?-->", " ", raw_text, flags=re.DOTALL)
-    text = re.sub(r"<ref\b[^>]*>.*?</ref\s*>", " ", text, flags=re.IGNORECASE | re.DOTALL)
     text = re.sub(r"<ref\b[^>]*/>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"<ref\b[^>]*>.*?</ref\s*>", " ", text, flags=re.IGNORECASE | re.DOTALL)
 
     clean_lines = []
     for raw_line in text.splitlines():
@@ -114,6 +116,7 @@ def clean_wikitext(raw_text, min_words_per_line=8):
         # Strip HTML tags BEFORE bare URLs so href="https://..." does not swallow text;
         # require a tag letter after < or </ so math inequalities (x < 5 ... y > 3) survive
         line = re.sub(r"</?[a-zA-Z][^>]*>", " ", line)
+        line = html.unescape(line)  # decode entities like 5&nbsp;km -> 5 km
 
         # Replace [https://... label] -> label, then remove bare [https://...] and raw URLs
         line = re.sub(r"\[https?://\S+\s+([^\]]+)\]", r"\1", line)
