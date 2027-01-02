@@ -843,16 +843,23 @@ def score_revisions(batch_df, batch_id):
         after_clean = clean_wikitext(after_txt, min_words_per_line=1)
         clean_word_count = count_prose_words(after_clean)
 
-        # Never score empty, markup-only, or too-short cleaned text
+        # Never score empty, markup-only, deletion-only, too-short, or unchanged cleaned text
         if not after_txt.strip():
             deletion_only = True
             skip_reason = "deletion_only"
         elif clean_word_count == 0:
             deletion_only = False
             skip_reason = "no_clean_prose"
+        elif row["added_words"] == 0:
+            # Words were only removed, so the remaining text was written by earlier editors
+            deletion_only = True
+            skip_reason = "deletion_only"
         elif clean_word_count < MIN_SCORABLE_WORDS:
             deletion_only = False
             skip_reason = "too_short_after_cleaning"
+        elif before_clean == after_clean:
+            deletion_only = False
+            skip_reason = "unchanged_prose"
         else:
             deletion_only = False
             skip_reason = None
@@ -883,14 +890,16 @@ def score_revisions(batch_df, batch_id):
             "removed_words": row["removed_words"],
             "added_words": row["added_words"],
             "size_band": row["size_band"],
-            "before_text": before_txt[:1600],
-            "after_text": after_txt[:1600],
-            "before_clean_text": before_clean[:1600],
-            "after_clean_text": after_clean[:1600],
+            "before_text": before_txt,
+            "after_text": after_txt,
+            "before_clean_text": before_clean,
+            "after_clean_text": after_clean,
             "clean_word_count": clean_word_count,
             "deletion_only": deletion_only,
             "skip_reason": skip_reason,
             "ai_score": None,
+            "ai_score_before": None,
+            "score_change": None,
             "high_score": None,
             "threshold": AI_THRESHOLD,
             "oov_rate": None,
@@ -908,11 +917,18 @@ def score_revisions(batch_df, batch_id):
     if len(texts_to_score) > 0:
         batch_probs = predict_ai_scores(texts_to_score)
         for rec_idx, clean_text, prob in zip(scorable_indices, texts_to_score, batch_probs):
-            score_val = round(float(prob), 3)
-            pending_records[rec_idx]["ai_score"] = score_val
-            pending_records[rec_idx]["high_score"] = score_val >= AI_THRESHOLD
-            pending_records[rec_idx]["oov_rate"] = compute_clean_oov(clean_text)
-            pending_records[rec_idx]["explanation"] = explain_clean_text(clean_text, top_k=5)
+            edit = pending_records[rec_idx]
+            exact_prob = float(prob)
+            edit["ai_score"] = round(exact_prob, 3)
+            edit["high_score"] = exact_prob >= AI_THRESHOLD
+            edit["oov_rate"] = compute_clean_oov(clean_text)
+            edit["explanation"] = explain_clean_text(clean_text, top_k=5)
+
+            # Track A scores the whole paragraph; score the old version too so we can see what changed
+            if count_prose_words(edit["before_clean_text"]) >= MIN_SCORABLE_WORDS:
+                before_prob = float(predict_ai_score(edit["before_clean_text"]))
+                edit["ai_score_before"] = round(before_prob, 3)
+                edit["score_change"] = round(edit["ai_score"] - edit["ai_score_before"], 3)
 
     # Pass 3: Deduplicate within batch by score_key and tally per-bot scoring metrics
     for record in pending_records:

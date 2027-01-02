@@ -1036,9 +1036,9 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 12: Stage counts vs DLQ, 5-min score windows, 1600-char excerpts, pure deletion, threshold
+        # TEST 12: Stage counts vs DLQ, 5-min score windows, full long excerpts (>1600 chars), pure deletion, threshold
         # ------------------------------------------------------------
-        print("\n=== Test 12: Stage counts vs DLQ, score windows, 1600-char text, and pure deletions ===")
+        print("\n=== Test 12: Stage counts vs DLQ, score windows, long text (>1600 chars), and pure deletions ===")
 
         bug5_dir = os.path.join(current_dir, "_tmp_test_bug5")
         if os.path.exists(bug5_dir):
@@ -1078,8 +1078,8 @@ def main():
                     if line.strip():
                         dlq_rows.append(json.loads(line))
 
-            # Part B: long 1200-char prose edit (75+), pure deletion (after=""), and failed diff
-            long_prose = " ".join(["sentence"] * 130)  # > 1000 chars, placeholder score = 0.95 (>= 0.8)
+            # Part B: long >2000-char prose edit (75+), pure deletion (after=""), and failed diff
+            long_prose = " ".join(["sentence"] * 250)  # > 2000 chars, must not be truncated at 1600
             rev_long = json.dumps({
                 "schema_version": 1,
                 "source": "replay",
@@ -1094,7 +1094,7 @@ def main():
                 "status": "fetched",
                 "error": None,
                 "removed_words": 0,
-                "added_words": 130,
+                "added_words": 250,
                 "size_band": "75+",
                 "before": "Short intro.",
                 "after": long_prose,
@@ -1202,7 +1202,9 @@ def main():
             and len(dlq_rows) == 1
             and dlq_rows[0]["error"] == "invalid JSON"
             and long_rec is not None
-            and len(long_rec["after_text"]) > 1000
+            and len(long_rec["after_text"]) == len(long_prose)
+            and len(long_rec["after_text"]) > 2000
+            and len(long_rec["after_clean_text"]) == len(long_prose)
             and long_rec["threshold"] == 0.8
             and long_rec["high_score"] is True
             and del_rec is not None
@@ -1214,7 +1216,7 @@ def main():
             and win_75_ok
             and win_del_ok
         ):
-            print("PASS: stage counts separated DLQ, score windows grouped by bot+size_band, full 1600-char text kept, and pure deletions handled")
+            print("PASS: stage counts separated DLQ, score windows grouped by bot+size_band, full >2000-char text kept, and pure deletions handled")
             passed += 1
         else:
             print("FAIL: Test 12 check failed")
@@ -1993,6 +1995,99 @@ def main():
             print("  kafka_err :", kafka_err_msg)
             print("  model_err :", model_err_msg)
             print("  output_err:", output_err_msg)
+            failed += 1
+
+        # ------------------------------------------------------------
+        # TEST 22: Track A skips deletions/unchanged prose and stores ai_score_before + score_change
+        # ------------------------------------------------------------
+        print("\n=== Test 22: Track A skips deletions/unchanged prose and records before-score ===")
+
+        old_prose = "The lake lies below the village and freezes over during the coldest months."
+        new_prose = old_prose + " Migrating birds gather at the northern shore where the reed beds provide shelter."
+        addition_rev = {
+            "source": "replay",
+            "event_id": "old-text-1",
+            "server_name": "en.wikipedia.org",
+            "title": "Fixture Lake",
+            "timestamp": 1767276120,
+            "bot": False,
+            "old_revision": 1,
+            "new_revision": 2,
+            "status": "fetched",
+            "removed_words": 0,
+            "added_words": 13,
+            "size_band": "8–24",
+            "before": old_prose,
+            "after": new_prose,
+        }
+        deletion_rev = dict(
+            addition_rev,
+            event_id="old-text-2",
+            old_revision=2,
+            new_revision=3,
+            removed_words=13,
+            added_words=0,
+            before=new_prose,
+            after=old_prose,
+        )
+        unchanged_rev = dict(
+            addition_rev,
+            event_id="old-text-3",
+            old_revision=3,
+            new_revision=4,
+            removed_words=8,
+            added_words=8,
+            before=old_prose + "{{cn}}",
+            after=old_prose,
+        )
+
+        old_text_dir = os.path.join(current_dir, "_tmp_test_old_text")
+        if os.path.exists(old_text_dir):
+            shutil.rmtree(old_text_dir)
+        stored_22 = {}
+        try:
+            spark_streaming.OUTPUT_DIR = os.path.join(old_text_dir, "scored_edits")
+            spark_streaming.METRICS_FILE = os.path.join(old_text_dir, "batch_metrics.jsonl")
+            spark_streaming.WINDOW_DIR = os.path.join(old_text_dir, "window_metrics")
+
+            edits_df = spark.createDataFrame(
+                [(json.dumps(addition_rev),), (json.dumps(deletion_rev),), (json.dumps(unchanged_rev),)],
+                ["value"],
+            )
+            spark_streaming.score_revisions(spark_streaming.parse_revisions(edits_df), batch_id=0)
+            with open(os.path.join(spark_streaming.OUTPUT_DIR, "scores.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        rec = json.loads(line)
+                        stored_22[rec["new_revision"]] = rec
+        finally:
+            spark_streaming.OUTPUT_DIR = old_output_dir
+            spark_streaming.METRICS_FILE = old_metrics_file
+            spark_streaming.WINDOW_DIR = old_window_dir_global
+            if os.path.exists(old_text_dir):
+                shutil.rmtree(old_text_dir)
+
+        added_rec = stored_22.get(2, {})
+        removed_rec = stored_22.get(3, {})
+        unchanged_rec = stored_22.get(4, {})
+        if (
+            removed_rec.get("ai_score") is None
+            and removed_rec.get("ai_score_before") is None
+            and removed_rec.get("deletion_only") is True
+            and removed_rec.get("skip_reason") == "deletion_only"
+            and unchanged_rec.get("ai_score") is None
+            and unchanged_rec.get("skip_reason") == "unchanged_prose"
+            and added_rec.get("ai_score") is not None
+            and added_rec.get("ai_score_before") is not None
+            and added_rec.get("score_change") == round(added_rec["ai_score"] - added_rec["ai_score_before"], 3)
+        ):
+            print(
+                f"PASS: deletion/unchanged skipped; addition scored after={added_rec['ai_score']}, "
+                f"before={added_rec['ai_score_before']}, change={added_rec['score_change']}"
+            )
+            passed += 1
+        else:
+            print("FAIL: Test 22 check failed:", added_rec, removed_rec, unchanged_rec)
             failed += 1
 
         # ------------------------------------------------------------
