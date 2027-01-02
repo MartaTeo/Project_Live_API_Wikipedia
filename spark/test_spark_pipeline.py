@@ -1675,6 +1675,11 @@ def main():
             "before": "2020",
             "after": "2021",
         })
+        # Batch 2 only has an older edit (14:19 UTC): the window closed by batch 1 must stay closed
+        older_edit = json.loads(rev_non_prose_1425)
+        older_edit["event_id"] = "lp-3"
+        older_edit["new_revision"] = 8602
+        older_edit["timestamp"] = 1767277140  # 14:19 UTC
 
         try:
             spark_streaming.OUTPUT_DIR = os.path.join(low_prose_dir, "scored_edits")
@@ -1690,6 +1695,11 @@ def main():
             spark_streaming.score_revisions(df_b1, batch_id=1)
             with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
                 wins_after_b1 = json.load(f)
+
+            df_b2 = spark_streaming.parse_revisions(spark.createDataFrame([(json.dumps(older_edit),)], ["value"]))
+            spark_streaming.score_revisions(df_b2, batch_id=2)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_score_windows.json"), "r", encoding="utf-8") as f:
+                wins_after_b2 = json.load(f)
         finally:
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
@@ -1706,16 +1716,19 @@ def main():
             and wins_after_b0[0]["threshold"] == spark_streaming.AI_THRESHOLD
             and len(wins_after_b1) == 1
             and wins_after_b1[0]["status"] == "closed"
+            and len(wins_after_b2) == 1
+            and wins_after_b2[0]["status"] == "closed"
             and legacy_dt is not None
             and legacy_dt.strftime("%Y-%m-%dT%H:%M:%SZ") == "2026-01-01T14:00:00Z"
             and bad_dt is None
         ):
-            print("PASS: low-prose batch closed expired score window, threshold tracked, and legacy timestamps parsed safely")
+            print("PASS: low-prose batch closed expired score window, stayed closed on older batch, and legacy timestamps parsed safely")
             passed += 1
         else:
             print("FAIL: Test 18 low-prose closure or timestamp parsing failed")
             print("  wins_after_b0:", wins_after_b0)
             print("  wins_after_b1:", wins_after_b1)
+            print("  wins_after_b2:", wins_after_b2)
             failed += 1
 
         # ------------------------------------------------------------

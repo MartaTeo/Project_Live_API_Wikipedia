@@ -593,6 +593,20 @@ def update_score_windows(all_scores, latest_batch_ts=None):
     if newest_dt is not None:
         watermark_dt = newest_dt - timedelta(minutes=REVISIONS_WATERMARK_MINUTES)
 
+    # A window that was already closed stays closed even if a later batch only has older edits
+    latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
+    closed_ends = set()
+    if os.path.exists(latest_score_win_path):
+        try:
+            with open(latest_score_win_path, "r", encoding="utf-8") as f:
+                for old_row in json.load(f):
+                    if old_row.get("status") == "closed":
+                        old_end = (old_row.get("window") or {}).get("end")
+                        if old_end:
+                            closed_ends.add(old_end)
+        except Exception:
+            pass
+
     summary_rows = []
     for b in buckets.values():
         if b["scored_count"] > 0:
@@ -607,7 +621,7 @@ def update_score_windows(all_scores, latest_batch_ts=None):
         else:
             avg_delay = None
 
-        if watermark_dt is not None and b["win_end_dt"] <= watermark_dt:
+        if b["window"]["end"] in closed_ends or (watermark_dt is not None and b["win_end_dt"] <= watermark_dt):
             status = "closed"
         else:
             status = "provisional"
@@ -638,7 +652,6 @@ def update_score_windows(all_scores, latest_batch_ts=None):
             str(r["threshold"]),
         )
     )
-    latest_score_win_path = os.path.join(WINDOW_DIR, "latest_score_windows.json")
     write_json_atomic(latest_score_win_path, summary_rows)
 
 
