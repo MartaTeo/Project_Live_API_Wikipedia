@@ -1036,9 +1036,9 @@ def main():
             failed += 1
 
         # ------------------------------------------------------------
-        # TEST 12: Stage counts vs DLQ, 5-min score windows, 1600-char excerpts, pure deletion, threshold
+        # TEST 12: Stage counts vs DLQ, 5-min score windows, full long excerpts (>1600 chars), pure deletion, threshold
         # ------------------------------------------------------------
-        print("\n=== Test 12: Stage counts vs DLQ, score windows, 1600-char text, and pure deletions ===")
+        print("\n=== Test 12: Stage counts vs DLQ, score windows, long text (>1600 chars), and pure deletions ===")
 
         bug5_dir = os.path.join(current_dir, "_tmp_test_bug5")
         if os.path.exists(bug5_dir):
@@ -1078,8 +1078,8 @@ def main():
                     if line.strip():
                         dlq_rows.append(json.loads(line))
 
-            # Part B: long 1200-char prose edit (75+), pure deletion (after=""), and failed diff
-            long_prose = " ".join(["sentence"] * 130)  # > 1000 chars, placeholder score = 0.95 (>= 0.8)
+            # Part B: long >2000-char prose edit (75+), pure deletion (after=""), and failed diff
+            long_prose = " ".join(["sentence"] * 250)  # > 2000 chars, must not be truncated at 1600
             rev_long = json.dumps({
                 "schema_version": 1,
                 "source": "replay",
@@ -1094,7 +1094,7 @@ def main():
                 "status": "fetched",
                 "error": None,
                 "removed_words": 0,
-                "added_words": 130,
+                "added_words": 250,
                 "size_band": "75+",
                 "before": "Short intro.",
                 "after": long_prose,
@@ -1202,7 +1202,9 @@ def main():
             and len(dlq_rows) == 1
             and dlq_rows[0]["error"] == "invalid JSON"
             and long_rec is not None
-            and len(long_rec["after_text"]) > 1000
+            and len(long_rec["after_text"]) == len(long_prose)
+            and len(long_rec["after_text"]) > 2000
+            and len(long_rec["after_clean_text"]) == len(long_prose)
             and long_rec["threshold"] == 0.8
             and long_rec["high_score"] is True
             and del_rec is not None
@@ -1214,7 +1216,7 @@ def main():
             and win_75_ok
             and win_del_ok
         ):
-            print("PASS: stage counts separated DLQ, score windows grouped by bot+size_band, full 1600-char text kept, and pure deletions handled")
+            print("PASS: stage counts separated DLQ, score windows grouped by bot+size_band, full >2000-char text kept, and pure deletions handled")
             passed += 1
         else:
             print("FAIL: Test 12 check failed")
