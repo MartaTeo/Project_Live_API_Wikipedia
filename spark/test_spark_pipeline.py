@@ -14,7 +14,7 @@ import socket
 import sys
 import time
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, max as spark_max, session_window, when, window
+from pyspark.sql.functions import col
 
 # Let Python find spark_streaming.py inside spark/
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -291,15 +291,8 @@ def main():
         events_df = spark_streaming.validate_raw_events(spark_streaming.parse_raw_events(win_input_df))
         events_df = events_df.filter(col("error").isNull())
 
-        tumbling_df = (
-            events_df
-            .filter(col("title") == "Fixture Lake")
-            .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
-            .agg(
-                count("*").alias("edit_count"),
-                count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-                avg("byte_delta").alias("avg_byte_delta"),
-            )
+        tumbling_df = spark_streaming.tumbling_windows(
+            events_df.filter(col("title") == "Fixture Lake")
         )
         tumbling_df.show(truncate=False)
 
@@ -324,17 +317,7 @@ def main():
         # ------------------------------------------------------------
         print("\n=== Test 5: 2-minute session window ===")
 
-        sessions_df = (
-            events_df
-            .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
-            .agg(
-                count("*").alias("edit_count"),
-                count(when(col("bot") == True, 1)).alias("bot_edits"),
-                count(when(col("bot") == False, 1)).alias("human_edits"),
-                count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-            )
-            .filter(col("edit_count") >= 2)
-        )
+        sessions_df = spark_streaming.edit_sessions(events_df).filter(col("edit_count") >= 2)
         sessions_df.show(truncate=False)
 
         session_rows = sessions_df.collect()
@@ -358,11 +341,7 @@ def main():
         print("\n=== Test 6: 10-minute sliding window (2-min slide) ===")
 
         single_edit_df = events_df.filter(col("title") == "Other Page")
-        sliding_df = (
-            single_edit_df
-            .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
-            .agg(count("*").alias("edit_count"))
-        )
+        sliding_df = spark_streaming.sliding_windows(single_edit_df)
         sliding_count = sliding_df.count()
         sliding_df.orderBy("window.start").show(truncate=False)
 
@@ -652,48 +631,14 @@ def main():
             spark.createDataFrame([(b1_human_1,), (b1_human_2,)], ["raw_value"])
         )
 
-        b0_tumbling = b0_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
-        b1_tumbling = b1_events.groupBy(window(col("event_ts"), "5 minutes"), col("bot")).agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
+        b0_tumbling = spark_streaming.tumbling_windows(b0_events)
+        b1_tumbling = spark_streaming.tumbling_windows(b1_events)
 
-        b0_sliding = b0_events.filter(col("bot") == True).groupBy(
-            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
-        ).agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
-        b1_sliding = b1_events.groupBy(
-            window(col("event_ts"), "10 minutes", "2 minutes"), col("bot")
-        ).agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
+        b0_sliding = spark_streaming.sliding_windows(b0_events.filter(col("bot") == True))
+        b1_sliding = spark_streaming.sliding_windows(b1_events)
 
-        b0_sessions = b0_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
-            count("*").alias("edit_count"),
-            count(when(col("bot") == True, 1)).alias("bot_edits"),
-            count(when(col("bot") == False, 1)).alias("human_edits"),
-            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-        )
-        b1_sessions = b1_events.groupBy(session_window(col("event_ts"), "2 minutes"), col("title")).agg(
-            count("*").alias("edit_count"),
-            count(when(col("bot") == True, 1)).alias("bot_edits"),
-            count(when(col("bot") == False, 1)).alias("human_edits"),
-            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-        )
+        b0_sessions = spark_streaming.edit_sessions(b0_events)
+        b1_sessions = spark_streaming.edit_sessions(b1_events)
 
         old_window_dir = spark_streaming.WINDOW_DIR
         test_window_dir = os.path.join(current_dir, "_tmp_test_windows")

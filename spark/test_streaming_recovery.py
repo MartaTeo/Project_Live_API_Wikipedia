@@ -15,7 +15,7 @@ import os
 import shutil
 import sys
 from pyspark.sql import SparkSession
-from pyspark.sql.functions import avg, col, count, max as spark_max, session_window, when, window
+from pyspark.sql.functions import col
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 if current_dir not in sys.path:
@@ -78,34 +78,9 @@ def run_raw_streams_once(spark, input_dir, ckpt_win, ckpt_sess):
     parsed_df = spark_streaming.parse_raw_events(raw_df)
     checked_df = spark_streaming.validate_raw_events(parsed_df)
 
-    valid_df = (
-        checked_df
-        .filter(col("error").isNull())
-        .withWatermark("event_ts", "2 minutes")
-        .dropDuplicatesWithinWatermark(["event_id"])
-    )
-
-    windows_df = (
-        valid_df
-        .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
-        .agg(
-            count("*").alias("edit_count"),
-            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-            avg("byte_delta").alias("avg_byte_delta"),
-            spark_max("event_ts").alias("last_event_ts"),
-        )
-    )
-
-    sessions_df = (
-        valid_df
-        .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
-        .agg(
-            count("*").alias("edit_count"),
-            count(when(col("bot") == True, 1)).alias("bot_edits"),
-            count(when(col("bot") == False, 1)).alias("human_edits"),
-            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-        )
-    )
+    valid_df = spark_streaming.keep_valid_events(checked_df)
+    windows_df = spark_streaming.tumbling_windows(valid_df)
+    sessions_df = spark_streaming.edit_sessions(valid_df)
 
     q_win = (
         windows_df.writeStream
@@ -133,11 +108,8 @@ def run_raw_streams_once(spark, input_dir, ckpt_win, ckpt_sess):
 def run_revision_stream_once(spark, input_dir, ckpt_rev):
     """Run one availableNow streaming pass for revisions from the saved checkpoint."""
     rev_raw_df = spark.readStream.text(input_dir)
-    rev_df = (
-        spark_streaming.parse_revisions(rev_raw_df)
-        .filter(col("event_ts").isNotNull())
-        .withWatermark("event_ts", spark_streaming.REVISIONS_WATERMARK)
-        .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
+    rev_df = spark_streaming.keep_valid_revisions(
+        spark_streaming.parse_revisions_checked(rev_raw_df)
     )
 
     q_rev = (

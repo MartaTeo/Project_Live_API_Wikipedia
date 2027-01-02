@@ -1322,6 +1322,65 @@ def save_sliding(batch_df, batch_id):
     print(f"Sliding windows (batch {batch_id}): {len(batch_records)} updated, {len(all_records)} total -> {latest_path}")
 
 
+def keep_valid_events(checked_df):
+    """Keep valid English article edits and drop duplicate event_ids within the 2-min watermark."""
+    return (
+        checked_df
+        .filter(col("error").isNull())
+        .withWatermark("event_ts", f"{WATERMARK_MINUTES} minutes")
+        .dropDuplicatesWithinWatermark(["event_id"])
+    )
+
+
+def keep_valid_revisions(rev_checked_df):
+    """Keep valid revision diffs and drop duplicates within the 15-min revision watermark."""
+    return (
+        rev_checked_df
+        .filter(col("rev_error").isNull())
+        .drop("raw_rev_value", "rev_error")
+        .withWatermark("event_ts", REVISIONS_WATERMARK)
+        .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
+    )
+
+
+def count_edits(valid_df, time_window):
+    """Count edits, translations, and average byte delta per time window and bot flag."""
+    return (
+        valid_df
+        .groupBy(time_window, col("bot"))
+        .agg(
+            count("*").alias("edit_count"),
+            count(when(col("is_translation") == True, 1)).alias("translation_edits"),
+            avg("byte_delta").alias("avg_byte_delta"),
+            spark_max("event_ts").alias("last_event_ts"),
+        )
+    )
+
+
+def tumbling_windows(valid_df):
+    """Build 5-minute tumbling windows by bot flag."""
+    return count_edits(valid_df, window(col("event_ts"), "5 minutes"))
+
+
+def sliding_windows(valid_df):
+    """Build 10-minute sliding windows (advancing every 2 minutes) by bot flag."""
+    return count_edits(valid_df, window(col("event_ts"), "10 minutes", "2 minutes"))
+
+
+def edit_sessions(valid_df):
+    """Group edits on the same normalized article title into 2-minute inactivity sessions."""
+    return (
+        valid_df
+        .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
+        .agg(
+            count("*").alias("edit_count"),
+            count(when(col("bot") == True, 1)).alias("bot_edits"),
+            count(when(col("bot") == False, 1)).alias("human_edits"),
+            count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
+        )
+    )
+
+
 class ProgressLog(StreamingQueryListener):
     """Record per-batch Spark metrics (dropped late rows, dropped duplicates, batch duration)."""
 
@@ -1428,12 +1487,7 @@ def main():
     checked_df = validate_raw_events(parsed_df)
 
     # Bounded deduplication: drop duplicate event_ids inside the 2-minute watermark
-    valid_df = (
-        checked_df
-        .filter(col("error").isNull())
-        .withWatermark("event_ts", f"{WATERMARK_MINUTES} minutes")
-        .dropDuplicatesWithinWatermark(["event_id"])
-    )
+    valid_df = keep_valid_events(checked_df)
 
     # Start all streaming queries inside try/finally so a partial failure never leaks queries
     queries = []
@@ -1461,16 +1515,7 @@ def main():
         # Each stateful window query (tumbling, session, sliding) keeps its own checkpoint
         # and state store, as required by Spark Structured Streaming.
         # Query 2: 5-minute tumbling windows by bot flag
-        windows_df = (
-            valid_df
-            .groupBy(window(col("event_ts"), "5 minutes"), col("bot"))
-            .agg(
-                count("*").alias("edit_count"),
-                count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-                avg("byte_delta").alias("avg_byte_delta"),
-                spark_max("event_ts").alias("last_event_ts"),
-            )
-        )
+        windows_df = tumbling_windows(valid_df)
 
         window_query = (
             windows_df.writeStream
@@ -1484,16 +1529,7 @@ def main():
         queries.append(window_query)
 
         # Query 3: 2-minute session windows per normalized article title (append mode)
-        sessions_df = (
-            valid_df
-            .groupBy(session_window(col("event_ts"), "2 minutes"), col("title"))
-            .agg(
-                count("*").alias("edit_count"),
-                count(when(col("bot") == True, 1)).alias("bot_edits"),
-                count(when(col("bot") == False, 1)).alias("human_edits"),
-                count(when(col("bot").isNull(), 1)).alias("unknown_bot_edits"),
-            )
-        )
+        sessions_df = edit_sessions(valid_df)
 
         session_query = (
             sessions_df.writeStream
@@ -1507,16 +1543,7 @@ def main():
         queries.append(session_query)
 
         # Query 4: 10-minute sliding windows (updated every 2 minutes) by bot flag
-        sliding_df = (
-            valid_df
-            .groupBy(window(col("event_ts"), "10 minutes", "2 minutes"), col("bot"))
-            .agg(
-                count("*").alias("edit_count"),
-                count(when(col("is_translation") == True, 1)).alias("translation_edits"),
-                avg("byte_delta").alias("avg_byte_delta"),
-                spark_max("event_ts").alias("last_event_ts"),
-            )
-        )
+        sliding_df = sliding_windows(valid_df)
 
         sliding_query = (
             sliding_df.writeStream
@@ -1559,13 +1586,7 @@ def main():
         )
         queries.append(rev_invalid_query)
 
-        revisions_df = (
-            rev_checked_df
-            .filter(col("rev_error").isNull())
-            .drop("raw_rev_value", "rev_error")
-            .withWatermark("event_ts", REVISIONS_WATERMARK)
-            .dropDuplicatesWithinWatermark(["event_id", "new_revision"])
-        )
+        revisions_df = keep_valid_revisions(rev_checked_df)
 
         # Query 5b: Score usable prose diffs and record retrieval health metrics
         score_query = (
