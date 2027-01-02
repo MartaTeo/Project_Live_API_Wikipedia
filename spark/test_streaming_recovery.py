@@ -113,6 +113,7 @@ def run_raw_streams_once(spark, input_dir, ckpt_win, ckpt_sess):
         .trigger(availableNow=True)
         .foreachBatch(spark_streaming.save_windows)
         .option("checkpointLocation", ckpt_win)
+        .queryName("windows")
         .start()
     )
     q_win.awaitTermination()
@@ -123,6 +124,7 @@ def run_raw_streams_once(spark, input_dir, ckpt_win, ckpt_sess):
         .trigger(availableNow=True)
         .foreachBatch(spark_streaming.save_sessions)
         .option("checkpointLocation", ckpt_sess)
+        .queryName("sessions")
         .start()
     )
     q_sess.awaitTermination()
@@ -143,6 +145,7 @@ def run_revision_stream_once(spark, input_dir, ckpt_rev):
         .trigger(availableNow=True)
         .foreachBatch(spark_streaming.score_revisions)
         .option("checkpointLocation", ckpt_rev)
+        .queryName("scored")
         .start()
     )
     q_rev.awaitTermination()
@@ -159,6 +162,8 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("ERROR")
+    progress_listener = spark_streaming.ProgressLog()
+    spark.streams.addListener(progress_listener)
 
     passed = 0
     failed = 0
@@ -170,6 +175,8 @@ def main():
     old_window_dir = spark_streaming.WINDOW_DIR
     old_output_dir = spark_streaming.OUTPUT_DIR
     old_metrics_file = spark_streaming.METRICS_FILE
+    old_progress_file = spark_streaming.PROGRESS_FILE
+    spark_streaming.PROGRESS_FILE = os.path.join(tmp_root, "query_progress.jsonl")
 
     try:
         # ------------------------------------------------------------
@@ -395,14 +402,55 @@ def main():
             print("raw_json_text:", raw_json_text)
             failed += 1
 
+        # ------------------------------------------------------------
+        # TEST 4: ProgressLog records dropped late rows, duplicates, and batch duration
+        # ------------------------------------------------------------
+        print("\n=== Streaming Test 4: ProgressLog query_progress.jsonl telemetry ===")
+
+        progress_rows = []
+        if os.path.exists(spark_streaming.PROGRESS_FILE):
+            with open(spark_streaming.PROGRESS_FILE, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        progress_rows.append(json.loads(line))
+
+        win_prog = [r for r in progress_rows if r.get("query") == "windows"]
+        sess_prog = [r for r in progress_rows if r.get("query") == "sessions"]
+        scored_prog = [r for r in progress_rows if r.get("query") == "scored"]
+        win_late_total = sum(r.get("late_rows_dropped", 0) for r in win_prog)
+        win_dup_total = sum(r.get("duplicates_dropped", 0) for r in win_prog)
+        win_input_total = sum(r.get("input_rows", 0) for r in win_prog)
+        has_batch_ms = any(r.get("batch_ms") is not None for r in win_prog)
+
+        if (
+            len(win_prog) > 0
+            and len(sess_prog) > 0
+            and len(scored_prog) > 0
+            and win_input_total >= 6
+            and win_late_total >= 1
+            and win_dup_total >= 1
+            and has_batch_ms
+        ):
+            print(
+                f"PASS: query_progress.jsonl recorded windows/sessions/scored "
+                f"(windows: input={win_input_total}, late_dropped={win_late_total}, dups_dropped={win_dup_total})"
+            )
+            passed += 1
+        else:
+            print("FAIL: ProgressLog did not record expected query_progress.jsonl metrics")
+            print("  win_prog:", win_prog)
+            failed += 1
+
         print(f"\nDone: {passed} passed, {failed} failed.")
         if failed > 0:
             sys.exit(1)
 
     finally:
+        spark.streams.removeListener(progress_listener)
         spark_streaming.WINDOW_DIR = old_window_dir
         spark_streaming.OUTPUT_DIR = old_output_dir
         spark_streaming.METRICS_FILE = old_metrics_file
+        spark_streaming.PROGRESS_FILE = old_progress_file
         if os.path.exists(tmp_root):
             shutil.rmtree(tmp_root)
         spark.stop()

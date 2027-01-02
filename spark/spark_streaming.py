@@ -3,10 +3,12 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 import pyspark
 from pyspark.sql import SparkSession
+from pyspark.sql.streaming import StreamingQueryListener
 from pyspark.sql.functions import (
     avg,
     coalesce,
@@ -66,6 +68,8 @@ INVALID_DIR = os.path.join(OUTPUT_BASE, "invalid_events")
 WINDOW_DIR = os.path.join(OUTPUT_BASE, "window_metrics")
 METRICS_FILE = os.path.join(OUTPUT_BASE, "batch_metrics.jsonl")
 STAGE_COUNTS_FILE = os.path.join(OUTPUT_BASE, "stage_counts.jsonl")
+PROGRESS_FILE = os.path.join(OUTPUT_BASE, "query_progress.jsonl")
+_PROGRESS_LOCK = threading.Lock()
 
 # Pick the Kafka connector jar that matches the installed PySpark version (3.5.x or 4.x)
 spark_version = pyspark.__version__
@@ -1318,6 +1322,46 @@ def save_sliding(batch_df, batch_id):
     print(f"Sliding windows (batch {batch_id}): {len(batch_records)} updated, {len(all_records)} total -> {latest_path}")
 
 
+class ProgressLog(StreamingQueryListener):
+    """Record per-batch Spark metrics (dropped late rows, dropped duplicates, batch duration)."""
+
+    def onQueryProgress(self, event):
+        progress = event.progress
+        late_rows = 0
+        duplicates = 0
+        for operator in progress.stateOperators or []:
+            late_rows += int(getattr(operator, "numRowsDroppedByWatermark", 0) or 0)
+            custom = getattr(operator, "customMetrics", None) or {}
+            duplicates += int(custom.get("numDroppedDuplicateRows", 0) or 0)
+
+        durations = progress.durationMs or {}
+        event_time = progress.eventTime or {}
+        line = {
+            "query": progress.name,
+            "batch_id": progress.batchId,
+            "batch_started": progress.timestamp,
+            "batch_ms": durations.get("triggerExecution"),
+            "input_rows": progress.numInputRows,
+            "late_rows_dropped": late_rows,
+            "duplicates_dropped": duplicates,
+            "watermark": event_time.get("watermark"),
+        }
+        with _PROGRESS_LOCK:
+            os.makedirs(os.path.dirname(PROGRESS_FILE) or ".", exist_ok=True)
+            with open(PROGRESS_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line) + "\n")
+
+    # Required StreamingQueryListener hooks (no action needed)
+    def onQueryStarted(self, event):
+        pass
+
+    def onQueryIdle(self, event):
+        pass
+
+    def onQueryTerminated(self, event):
+        pass
+
+
 def check_before_start():
     """Stop with a clear error before Spark writes placeholder scores or overwrites old counts."""
     first_server = KAFKA_SERVER.split(",")[0].strip()
@@ -1364,6 +1408,7 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("ERROR")
+    spark.streams.addListener(ProgressLog())
 
     # ------------------------------------------------------------
     # Part A: Read raw Wikimedia events from Marta's raw topic
@@ -1408,6 +1453,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(save_invalid)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "invalid"))
+            .queryName("invalid")
             .start()
         )
         queries.append(invalid_query)
@@ -1432,6 +1478,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(save_windows)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "windows"))
+            .queryName("windows")
             .start()
         )
         queries.append(window_query)
@@ -1454,6 +1501,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(save_sessions)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sessions"))
+            .queryName("sessions")
             .start()
         )
         queries.append(session_query)
@@ -1476,6 +1524,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(save_sliding)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "sliding"))
+            .queryName("sliding")
             .start()
         )
         queries.append(sliding_query)
@@ -1505,6 +1554,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(save_invalid_revisions)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "rev_invalid"))
+            .queryName("rev_invalid")
             .start()
         )
         queries.append(rev_invalid_query)
@@ -1523,6 +1573,7 @@ def main():
             .trigger(processingTime="10 seconds")
             .foreachBatch(score_revisions)
             .option("checkpointLocation", os.path.join(CHECKPOINT_DIR, "scored"))
+            .queryName("scored")
             .start()
         )
         queries.append(score_query)
