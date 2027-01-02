@@ -1596,6 +1596,23 @@ def main():
                 drift_doc = json.load(f)
             with open(spark_streaming.METRICS_FILE, "r", encoding="utf-8") as f:
                 drift_batch_metrics = json.loads(f.readline())
+
+            # Check updated 30-sample minimum and two-sided 0.15 shift threshold
+            spark_streaming.update_drift_summary([{"model_version": spark_streaming.model_version, "ai_score": 0.9}] * 5)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_drift.json"), "r", encoding="utf-8") as f:
+                drift_small = json.load(f)
+
+            spark_streaming.update_drift_summary([{"model_version": spark_streaming.model_version, "ai_score": 0.75}] * 40)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_drift.json"), "r", encoding="utf-8") as f:
+                drift_high = json.load(f)
+
+            spark_streaming.update_drift_summary([{"model_version": spark_streaming.model_version, "ai_score": 0.25}] * 40)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_drift.json"), "r", encoding="utf-8") as f:
+                drift_low = json.load(f)
+
+            spark_streaming.update_drift_summary([{"model_version": spark_streaming.model_version, "ai_score": 0.50}] * 40)
+            with open(os.path.join(spark_streaming.WINDOW_DIR, "latest_drift.json"), "r", encoding="utf-8") as f:
+                drift_near = json.load(f)
         finally:
             spark_streaming.OUTPUT_DIR = old_output_dir
             spark_streaming.METRICS_FILE = old_metrics_file
@@ -1614,10 +1631,14 @@ def main():
             and bot_anoms[0].get("user") == "StyleBot"
             and isinstance(bot_anoms[0].get("explanation"), dict)
             and drift_batch_metrics.get("bot_high_score") == 1
+            and drift_small.get("score_shift_alert") is False
+            and drift_high.get("score_shift_alert") is True
+            and drift_low.get("score_shift_alert") is True
+            and drift_near.get("score_shift_alert") is False
         ):
             print(
-                f"PASS: latest_drift.json tracked live score/OOV vs baseline and flagged StyleBot anomaly "
-                f"(score={bot_anoms[0]['ai_score']})"
+                f"PASS: latest_drift.json tracked live score/OOV vs baseline, enforced 30-edit/0.15 two-sided drift alerts, "
+                f"and flagged StyleBot anomaly (score={bot_anoms[0]['ai_score']})"
             )
             passed += 1
         else:

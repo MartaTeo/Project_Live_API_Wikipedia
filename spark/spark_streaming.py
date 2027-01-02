@@ -656,7 +656,7 @@ def update_score_windows(all_scores, latest_batch_ts=None):
 
 
 def update_drift_summary(all_scores):
-    """Compare rolling live scores & OOV rates against the offline GEN drift baseline."""
+    """Compare the mean score and unknown-word rate of all edits stored so far with the GEN test set."""
     if len(all_scores) == 0:
         return
 
@@ -725,17 +725,10 @@ def update_drift_summary(all_scores):
     else:
         oov_shift = None
 
-    oov_drift_alert = (
-        scored_count >= 5
-        and oov_shift is not None
-        and oov_shift > 0.15
-    )
-    score_shift_alert = (
-        scored_count >= 5
-        and live_mean_score is not None
-        and base_ai_mean is not None
-        and live_mean_score > float(base_ai_mean)
-    )
+    # An alert means live text looks different from the GEN test set, not that AI was found
+    enough_data = scored_count >= 30
+    oov_drift_alert = enough_data and oov_shift is not None and oov_shift > 0.15
+    score_shift_alert = enough_data and score_shift is not None and abs(score_shift) > 0.15
 
     drift_report = {
         "updated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
